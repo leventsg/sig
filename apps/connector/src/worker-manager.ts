@@ -17,7 +17,10 @@ import { RESUME_PROMPT, PiAdapter } from "./pi-adapter.ts";
 import { externalActivity, observeSession } from "./session-observation.ts";
 import { findSessionHolders } from "./session-holders.ts";
 import { ProgressThrottle } from "./progress.ts";
+import { observeCodexSession, inspectCodexSessionTail, externalCodexActivity, codexRecoveryCursor } from "./codex-session.ts";
+import { statSync } from "node:fs";
 import { inspectSessionTail, type SessionTail } from "./session-tail.ts";
+import { readCodexHistory } from "./codex-history.ts";
 import { readSessionHistory } from "./session-history.ts";
 import { readFullSessionHistory, claudeSessionPath } from "./full-session-history.ts";
 import type { HistoryPage } from "@alexlikevibe/protocol";
@@ -269,6 +272,76 @@ export class WorkerManager {
    * start_worker for the same id overwrites it.
    */
   private readonly runPrompts = new Map<string, string>();
+  /** Codex may finish before turn/start responds. Publish started/resumed first. */
+  private readonly codexEventBuffers = new Map<string, RawAdapterEvent[]>();
+
+  private bufferCodexEvents(workerId: string): void {
+    if (this.store.getWorker(workerId)?.agent === "codex") this.codexEventBuffers.set(workerId, []);
+  }
+  private async flushCodexEvents(workerId: string): Promise<void> {
+    const events = this.codexEventBuffers.get(workerId) ?? [];
+    this.codexEventBuffers.delete(workerId);
+    for (const event of events) await this.onAdapterEvent(event);
+  }
+  private async quarantineCodexDelivery(workerId: string, error: unknown): Promise<boolean> {
+    if (this.store.getWorker(workerId)?.agent !== "codex" || (error as { code?: string })?.code !== "delivery_uncertain") return false;
+    await this.breakWorker(workerId, "unknown", "Codex turn acceptance is uncertain; inspect the thread before sending another task.", "delivery_uncertain");
+    return true;
+  }
+  private ensureCodexResumeAvailable(worker: WorkerRow): void {
+    if (worker.agent !== "codex") return;
+    const adapter = this.adapterOfWorker(worker);
+    if (adapter.isRunning?.(worker.workerId) && (adapter.isStreaming?.(worker.workerId) || worker.state === "running" || worker.state === "starting")) {
+      throw new CommandError("already_running", "Codex already has an active turn; use send or interrupt instead of resume");
+    }
+  }
+
+  /** Recover only from native evidence; incomplete records never prove non-delivery. */
+  private async reconcileCodexWorker(worker: WorkerRow, reason: string): Promise<void> {
+    if (!worker.sessionId && !worker.sessionFile) {
+      await this.breakWorker(worker.workerId, "unknown", "Connector restarted before Codex established a thread; the task never began.", "startup_interrupted");
+      return;
+    }
+    // A prior recovery checkpoint is immutable until a new task is actually delivered.
+    // Never absorb writes made by another owner while this worker waited in backoff.
+    if (worker.lastKnownEntryId?.startsWith("codex-recovery-v1:")) {
+      const activity = externalCodexActivity(observeCodexSession(worker.sessionFile), worker.lastKnownEntryId);
+      if (activity) {
+        await this.breakWorker(worker.workerId, "unknown", "Codex session changed after its recovery checkpoint; inspect external activity before continuing.", activity.partial ? "session_changed" : "session_in_use");
+        return;
+      }
+    }
+    const tail = worker.lastKnownEntryId
+      ? inspectCodexSessionTail(worker.sessionFile, { baseline: worker.lastKnownEntryId, threadId: worker.sessionId ?? undefined })
+      : { kind: "ambiguous" as const };
+    if (tail.kind === "ambiguous") {
+      await this.breakWorker(worker.workerId, "unknown", "Codex session evidence is missing, replaced, incomplete, or has no trustworthy baseline; inspect it before continuing.", "session_ambiguous");
+      return;
+    }
+    if (tail.kind === "not_started") {
+      await this.breakWorker(worker.workerId, "unknown", "Codex thread was established but the task never began.", "startup_interrupted");
+      return;
+    }
+    const current = this.store.getWorker(worker.workerId);
+    if (!current || !(IN_FLIGHT_STATES.has(current.state) || current.state === "lost")) return;
+    if (tail.kind === "settled") {
+      const git = worker.worktree && worker.base ? await collectGitFacts(worker.worktree, worker.base).catch(() => undefined) : undefined;
+      const fresh = this.store.getWorker(worker.workerId);
+      if (!fresh || !(IN_FLIGHT_STATES.has(fresh.state) || fresh.state === "lost")) return;
+      // Keep the running-window evidence until both durable events exist. A crash
+      // between event writes may repeat a report, but must not erase settlement.
+      await this.emitEvent(worker.workerId, "report", { ...tail.report, ...(git ? { git } : {}) });
+      await this.emitEvent(worker.workerId, "settled", { outcome: "reported" });
+      this.store.setWorkerState(worker.workerId, "idle", "reported");
+      this.recordSessionTail(worker.workerId, true);
+      this.pumpQueuedWorkers();
+      return;
+    }
+    this.recordSessionTail(worker.workerId);
+    this.store.setWorkerState(worker.workerId, "lost", reason);
+    await this.emitEvent(worker.workerId, "lost", { reason });
+    this.scheduleAutoResume(worker.workerId, reason);
+  }
 
   constructor(options: WorkerManagerOptions) {
     this.store = options.store;
@@ -370,6 +443,8 @@ export class WorkerManager {
         const workerId = commandWorkerId(args, envelopeWorkerId, kind);
         const reason = typeof args.reason === "string" && args.reason.length > 0 ? args.reason : "manual";
         return this.withTransition(workerId, async () => {
+          const candidate = this.store.getWorker(workerId);
+          if (candidate) this.ensureCodexResumeAvailable(candidate);
           const count = this.store.recordResume(workerId, this.resumeWindowMs);
           await this.resumeWorker(workerId, reason, count, { commandId });
           return { resumed: true, count };
@@ -437,6 +512,12 @@ export class WorkerManager {
         "agent_mismatch",
         `worker ${args.workerId} already ran as ${existingRow.agent ?? "pi"}; workerIds are never reused across agents`,
       );
+    }
+
+    // Worker mode is persisted for cold continuation. Reusing a Codex worker under
+    // another mode would otherwise restore the old permissions on the next spawn.
+    if (existingRow?.agent === "codex" && existingRow.mode !== args.mode) {
+      throw new CommandError("mode_mismatch", "Use a new worker ID when changing Codex permission mode");
     }
 
     // --- Repository whitelist (§8.1): a start_worker for an unregistered repo is rejected.
@@ -567,8 +648,9 @@ export class WorkerManager {
         // §6.3/§10: fires between get_state and the prompt RPC — the earliest moment the
         // session exists. From here on, a crash leaves decidable evidence behind: the
         // worker's tail baseline, and the command's write-ahead marker expectation.
-        onSession: (sessionFile, lastKnownEntryId) => {
-          if (sessionFile) this.store.setSessionObservation(args.workerId, sessionFile, lastKnownEntryId);
+        onSession: (sessionFile, lastKnownEntryId, metadata) => {
+          if (this.stopRequested.has(args.workerId)) throw new CommandError("aborted", "worker was stopped before task delivery");
+          if (sessionFile || metadata?.sessionId) this.store.setSessionObservation(args.workerId, sessionFile, lastKnownEntryId, metadata?.sessionId);
           this.expectCommandMarker(commandId, args.workerId, sessionFile, lastKnownEntryId);
         },
         // §13: approveProject comes from the repo's local config, never from the command.
@@ -578,6 +660,7 @@ export class WorkerManager {
       };
 
       try {
+        this.bufferCodexEvents(spec.workerId);
         handle = await adapter.start(spec);
       } catch (err) {
         if (this.stopRequested.has(args.workerId)) {
@@ -609,6 +692,7 @@ export class WorkerManager {
         state: "running",
         sessionId: handle.sessionId,
         sessionFile: handle.sessionFile ?? null,
+        lastKnownEntryId: this.store.getWorker(handle.workerId)?.lastKnownEntryId ?? null,
         branch,
         worktree,
         base,
@@ -622,8 +706,10 @@ export class WorkerManager {
         branch,
         ...(readonlyWorktree ? { base } : {}),
       });
+      await this.flushCodexEvents(args.workerId);
       return result;
     } catch (err) {
+      this.codexEventBuffers.delete(args.workerId);
       releaseLock(this.stateDir, args.workerId);
       this.active.delete(args.workerId);
       // The launch failed (or was aborted by a stop): the original prompt is void either way.
@@ -697,7 +783,7 @@ export class WorkerManager {
       return;
     }
     const inFlight = worker ? IN_FLIGHT_STATES.has(worker.state) || worker.state === "lost" : false;
-    if (inFlight && this.launching.has(workerId)) this.stopRequested.add(workerId);
+    if (this.launching.has(workerId)) this.stopRequested.add(workerId);
     // Cancel a pending automatic resume: the stop is the user's final word for this run.
     const timer = this.resumeTimers.get(workerId);
     if (timer) {
@@ -1086,7 +1172,7 @@ export class WorkerManager {
         // delivery runs its own expectCommandMarker when it relaunches.)
         return this.deferSendUntilRunEnd(worker, commandId, input, how);
       }
-      this.expectCommandMarker(commandId, workerId);
+      this.expectCommandMarker(commandId, workerId, undefined, undefined, false);
       await adapter.send(workerId, { text: input.text, images: input.images, commandId }, how);
       return how === "steer" ? { delivery: "steer", effect: "after_current_tools" } : { delivery: "follow_up" };
     }
@@ -1113,14 +1199,24 @@ export class WorkerManager {
     const { workerId } = worker;
     this.store.setWorkerState(workerId, "running");
     this.expectCommandMarker(commandId, workerId);
+    const codex = worker.agent === "codex";
+    if (codex) this.launching.add(workerId);
     try {
+      this.bufferCodexEvents(workerId);
       await this.adapterOfWorker(worker).send(workerId, { text: input.text, images: input.images, commandId }, "prompt");
+      if (codex && this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during prompt delivery");
     } catch (err) {
+      this.codexEventBuffers.delete(workerId);
+      if (codex && this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during prompt delivery");
+      if (await this.quarantineCodexDelivery(workerId, err)) throw err;
       this.store.setWorkerState(workerId, "idle");
       this.armIdleReclaim(workerId);
       throw err;
+    } finally {
+      if (codex) { this.launching.delete(workerId); this.stopRequested.delete(workerId); }
     }
     await this.emitEvent(workerId, "started", { sessionId: worker.sessionId ?? workerId, cwd: worker.worktree ?? undefined });
+    await this.flushCodexEvents(workerId);
     return { delivery: "prompt" };
   }
 
@@ -1137,12 +1233,15 @@ export class WorkerManager {
     if (!cwd) throw new CommandError("startup_failed", `no worktree or repo path to reach worker ${workerId} in`);
     const lock = acquireLock(this.stateDir, workerId);
     if (!lock.ok) throw new CommandError("lock_held", `worker ${workerId} is locked by pid ${lock.pid}`, true);
+    this.launching.add(workerId);
     // §10 gate before any state claim: a refusal (session_in_use) must leave the worker
     // exactly as it was — idle, lock released — so a retry after the holder exits works.
     try {
       await this.checkSessionBeforeRelaunch(worker);
+      if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during continuation");
     } catch (err) {
       releaseLock(this.stateDir, workerId);
+      this.launching.delete(workerId); this.stopRequested.delete(workerId);
       throw err;
     }
     this.store.setWorkerState(workerId, "starting");
@@ -1159,8 +1258,9 @@ export class WorkerManager {
       mode: worker.mode === "readonly" ? "readonly" : "write",
       prompt: input.text,
       commandId,
-      onSession: (sessionFile, lastKnownEntryId) => {
-        if (sessionFile) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId);
+      onSession: (sessionFile, lastKnownEntryId, metadata) => {
+        if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped before task delivery");
+        if (sessionFile || metadata?.sessionId) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId, metadata?.sessionId);
         this.expectCommandMarker(commandId, workerId, sessionFile, lastKnownEntryId);
       },
       // §13: approveProject comes from the repo's local config on every spawn — the
@@ -1170,9 +1270,15 @@ export class WorkerManager {
       // The worker already has a session: agents whose session id is not the workerId
       // (Claude Code) resume it instead of deriving a fresh one (issue #17).
       resumeSessionId: worker.sessionId ?? undefined,
+      resumeSessionFile: worker.sessionFile ?? undefined,
     };
     try {
+      this.bufferCodexEvents(workerId);
       const handle = await this.adapterOfWorker(worker).start(spec);
+      if (this.stopRequested.has(workerId)) {
+        await this.adapterOfWorker(worker).stopProcess(workerId).catch(() => undefined);
+        throw new CommandError("aborted", "worker was stopped during continuation");
+      }
       this.store.upsertWorker({
         workerId,
         threadId: worker.threadId,
@@ -1181,6 +1287,7 @@ export class WorkerManager {
         state: "running",
         sessionId: handle.sessionId,
         sessionFile: handle.sessionFile ?? null,
+        lastKnownEntryId: this.store.getWorker(handle.workerId)?.lastKnownEntryId ?? null,
         branch: worker.branch,
         worktree: worker.worktree,
         base: worker.base,
@@ -1191,15 +1298,24 @@ export class WorkerManager {
         cwd,
         branch: worker.branch ?? undefined,
       });
+      await this.flushCodexEvents(workerId);
       return { delivery: "prompt", relaunched: true };
     } catch (err) {
+      this.codexEventBuffers.delete(workerId);
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);
+      if (this.stopRequested.has(workerId) || (err as { code?: string }).code === "aborted") {
+        await this.adapterOfWorker(worker).stopProcess(workerId).catch(() => undefined);
+        throw new CommandError("aborted", "worker was stopped during continuation");
+      }
+      if (await this.quarantineCodexDelivery(workerId, err)) throw err;
       this.store.setWorkerState(workerId, "idle");
       this.armIdleReclaim(workerId); // no live process → the reclaim no-ops; keeps the idle paths symmetric
       const code = (err as { code?: string }).code ?? "startup_failed";
       const message = err instanceof Error ? err.message : String(err);
       throw new CommandError(code, `cold-start send failed: ${message}`);
+    } finally {
+      this.launching.delete(workerId); this.stopRequested.delete(workerId);
     }
   }
 
@@ -1495,6 +1611,14 @@ export class WorkerManager {
   async history(workerId: string, since: string | undefined, maxBytes: number, format?: "full"): Promise<HistoryPage> {
     const worker = this.store.getWorker(workerId);
     if (!worker) throw new CommandError("not_found", `worker ${workerId} is unknown on this machine`);
+    if (worker.agent === "codex") {
+      if (!worker.sessionFile || !worker.sessionId) throw new CommandError("history_unavailable", "This Codex worker has no local session record yet.");
+      try { return await readCodexHistory(worker.sessionFile, worker.sessionId, since, maxBytes, format); }
+      catch (error) {
+        if ((error as { code?: string }).code === "no_history") throw new CommandError("history_unavailable", error instanceof Error ? error.message : "The local Codex session record is unavailable.");
+        throw error;
+      }
+    }
     if (format === "full") {
       // The agent's own record on this machine, whether or not its process is still running.
       let path: string | null = worker.sessionFile ?? null;
@@ -1538,6 +1662,10 @@ export class WorkerManager {
     removeStaleLocks(this.stateDir);
     for (const worker of this.store.listWorkers()) {
       if (this.crashed) return;
+      if (worker.agent === "codex" && (worker.state === "lost" || IN_FLIGHT_STATES.has(worker.state))) {
+        await this.reconcileCodexWorker(worker, "connector_restart");
+        continue;
+      }
       if (worker.state === "lost") {
         // A resume was pending when the connector died (e.g. killed mid-reconciliation or
         // inside the backoff window): schedule again — the persisted budget bounds this.
@@ -1683,6 +1811,7 @@ export class WorkerManager {
     const worker = this.store.getWorker(workerId);
     if (!worker) throw new CommandError("not_found", `worker ${workerId} is unknown on this machine`);
     const adapter = this.adapterOfWorker(worker);
+    this.ensureCodexResumeAvailable(worker);
     if (worker.state === "queued") {
       // §8.2: a queued write worker has no session yet — there is nothing to resume. It
       // starts on its own when the repo's serial slot frees.
@@ -1702,10 +1831,22 @@ export class WorkerManager {
     if (adapter.isRunning?.(workerId)) {
       const commandId = options.commandId;
       if (commandId) this.expectCommandMarker(commandId, workerId);
-      await adapter.resume(workerId, reason, commandId ? { commandId } : undefined);
-      this.recordSessionTail(workerId);
+      this.bufferCodexEvents(workerId);
+      if (worker.agent === "codex") { this.store.setWorkerState(workerId, "recovering"); this.launching.add(workerId); }
+      try {
+        await adapter.resume(workerId, reason, commandId ? { commandId } : undefined);
+        if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during resume");
+      }
+      catch (error) {
+        this.codexEventBuffers.delete(workerId);
+        if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during resume");
+        if (!await this.quarantineCodexDelivery(workerId, error) && worker.agent === "codex" && this.store.getWorker(workerId)?.state === "recovering") this.store.setWorkerState(workerId, "idle");
+        throw error;
+      } finally { this.launching.delete(workerId); this.stopRequested.delete(workerId); }
+      if (worker.agent !== "codex") this.recordSessionTail(workerId);
       this.store.setWorkerState(workerId, "running");
       await this.emitEvent(workerId, "resumed", { reason, count });
+      await this.flushCodexEvents(workerId);
       return;
     }
     const repo = this.store.getRepo(worker.repoId);
@@ -1751,8 +1892,9 @@ export class WorkerManager {
       mode: worker.mode === "readonly" ? "readonly" : "write",
       prompt: RESUME_PROMPT,
       commandId: options.commandId ?? `resume-${count}-${this.now()}`,
-      onSession: (sessionFile, lastKnownEntryId) => {
-        if (sessionFile) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId);
+      onSession: (sessionFile, lastKnownEntryId, metadata) => {
+        if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped before task delivery");
+        if (sessionFile || metadata?.sessionId) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId, metadata?.sessionId);
         this.expectCommandMarker(options.commandId, workerId, sessionFile, lastKnownEntryId);
       },
       // §13: the repo's local trust applies to resumes exactly like first starts.
@@ -1760,6 +1902,7 @@ export class WorkerManager {
       // The session exists (this is a resume): Claude Code resumes its UUID session
       // instead of deriving a fresh one (issue #17).
       resumeSessionId: worker.sessionId ?? undefined,
+      resumeSessionFile: worker.sessionFile ?? undefined,
     };
     this.active.set(workerId, {
       repoId: worker.repoId,
@@ -1770,6 +1913,7 @@ export class WorkerManager {
     try {
       let handle: WorkerHandle;
       try {
+        this.bufferCodexEvents(spec.workerId);
         handle = await adapter.start(spec);
       } catch (err) {
         if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during resume");
@@ -1788,6 +1932,7 @@ export class WorkerManager {
         state: "running",
         sessionId: handle.sessionId,
         sessionFile: handle.sessionFile ?? null,
+        lastKnownEntryId: this.store.getWorker(handle.workerId)?.lastKnownEntryId ?? null,
         branch: worker.branch,
         worktree: worker.worktree,
         base: worker.base,
@@ -1795,9 +1940,13 @@ export class WorkerManager {
       this.startSnapshotLoop();
       this.watchdog.start();
       await this.emitEvent(workerId, "resumed", { reason, count });
+      await this.flushCodexEvents(workerId);
     } catch (err) {
+      this.codexEventBuffers.delete(workerId);
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);
+      if (this.stopRequested.has(workerId)) throw new CommandError("aborted", "worker was stopped during resume");
+      await this.quarantineCodexDelivery(workerId, err);
       if (err instanceof CommandError && err.code === "aborted") {
         // The stop already settled this worker (idle + settled:aborted); leave its
         // bookkeeping untouched (review finding 3, same window on the resume path).
@@ -1912,6 +2061,7 @@ export class WorkerManager {
     const owner = worker ? this.adapterOfWorkerOrNull(worker) : null;
     if (owner) await owner.stopProcess(workerId);
     else await this.stopProcessEverywhere(workerId);
+    if (worker?.agent === "codex") this.recordSessionTail(workerId);
     await this.cleanupOrphans(workerId);
     // The process_exit handler's releaseLock rides a microtask; release again rather than
     // race it — releaseLock on an already-removed file is a no-op.
@@ -1933,12 +2083,18 @@ export class WorkerManager {
       threadId: worker.threadId,
       cwd,
       mode: worker.mode === "readonly" ? "readonly" : "write",
-      prompt: `${original}\n\n${stallContinueNote(why)}`,
+      prompt: worker.agent === "codex" ? `${RESUME_PROMPT}\n\n${stallContinueNote(why)}` : `${original}\n\n${stallContinueNote(why)}`,
       commandId: `stall-respawn-${this.now()}`,
+      onSession: (sessionFile, lastKnownEntryId, metadata) => {
+        const current = this.store.getWorker(workerId);
+        if (this.stopRequested.has(workerId) || current?.state !== "recovering") throw new CommandError("aborted", "worker was stopped before watchdog continuation");
+        if (sessionFile || metadata?.sessionId) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId, metadata?.sessionId);
+      },
       // §13: reproduce the original launch's trust mode — the respawn is the same run.
       approveProject: repo?.approved === true ? true : undefined,
       // Same session as the stalled run (issue #17: Claude Code resumes its UUID).
       resumeSessionId: worker.sessionId ?? undefined,
+      resumeSessionFile: worker.sessionFile ?? undefined,
     };
     this.active.set(workerId, {
       repoId: worker.repoId,
@@ -1947,6 +2103,10 @@ export class WorkerManager {
       base: worker.base ?? undefined,
     });
     try {
+      if (worker.agent === "codex") await this.checkSessionBeforeRelaunch(worker);
+      const beforeStart = this.store.getWorker(workerId);
+      if (this.stopRequested.has(workerId) || beforeStart?.state !== "recovering") throw new CommandError("aborted", "worker was stopped before watchdog continuation");
+      this.bufferCodexEvents(workerId);
       const handle = await this.adapterOfWorker(worker).start(spec);
       // A stop is not a transition and can land while adapter.start is in flight: it settles
       // the worker (idle + settled:aborted) and its verdict must survive (the resume path
@@ -1966,6 +2126,7 @@ export class WorkerManager {
         state: "running",
         sessionId: handle.sessionId,
         sessionFile: handle.sessionFile ?? null,
+        lastKnownEntryId: this.store.getWorker(handle.workerId)?.lastKnownEntryId ?? null,
         branch: worker.branch,
         worktree: worker.worktree,
         base: worker.base,
@@ -1973,7 +2134,9 @@ export class WorkerManager {
       this.startSnapshotLoop();
       this.watchdog.start();
       await this.emitEvent(workerId, "resumed", { reason: "stall", count: 1 });
+      await this.flushCodexEvents(workerId);
     } catch (err) {
+      this.codexEventBuffers.delete(workerId);
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);
       throw err;
@@ -2059,6 +2222,8 @@ export class WorkerManager {
 
   private async onAdapterEvent(event: RawAdapterEvent): Promise<void> {
     if (this.crashed) return;
+    const buffered = this.codexEventBuffers.get(event.workerId);
+    if (buffered) { buffered.push(event); return; }
     switch (event.type) {
       case "progress": {
         const throttle = this.throttles.get(event.workerId) ?? new ProgressThrottle();
@@ -2074,7 +2239,7 @@ export class WorkerManager {
       }
       case "settled": {
         const context = this.active.get(event.workerId);
-        this.recordSessionTail(event.workerId); // §10 baseline: everything up to this settle is ours
+        if (this.store.getWorker(event.workerId)?.agent !== "codex") this.recordSessionTail(event.workerId, true);
         // `report` merged with GitFacts (§7.2): facts come from git, not the model.
         if (event.outcome === "reported" && event.report) {
           const git =
@@ -2098,6 +2263,8 @@ export class WorkerManager {
           // §4.1: the process stays for the idle window (hot idle), then is reclaimed.
           this.armIdleReclaim(event.workerId);
         }
+        // Native recovery must retain the run start through report/settled persistence.
+        if (this.store.getWorker(event.workerId)?.agent === "codex") this.recordSessionTail(event.workerId, true);
         // An interrupt waiting for agent_settled{aborted:true} (§6.2) is released by any
         // settle — the run is over either way.
         for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
@@ -2119,7 +2286,7 @@ export class WorkerManager {
         return;
       }
       case "process_exit": {
-        this.recordSessionTail(event.workerId); // §10: adopt whatever the process wrote before dying
+        if (!event.unexpected || this.store.getWorker(event.workerId)?.agent !== "codex") this.recordSessionTail(event.workerId);
         await this.emitEvent(event.workerId, "process_exit", { code: event.code, signal: event.signal });
         releaseLock(this.stateDir, event.workerId);
         this.throttles.delete(event.workerId);
@@ -2135,6 +2302,11 @@ export class WorkerManager {
         // children (§9.3), then try the automatic resume (§9.2).
         if (event.unexpected && worker && IN_FLIGHT_STATES.has(worker.state)) {
           await this.cleanupOrphans(event.workerId);
+          if (worker.agent === "codex") {
+            const current = this.store.getWorker(event.workerId);
+            if (current && IN_FLIGHT_STATES.has(current.state) && !this.stopRequested.has(event.workerId)) await this.reconcileCodexWorker(current, "process_exit");
+            return;
+          }
           this.store.setWorkerState(event.workerId, "lost", "crash");
           await this.emitEvent(event.workerId, "lost", {
             reason: "process_exit",
@@ -2150,11 +2322,16 @@ export class WorkerManager {
 
   /** §10: refresh the worker's external-activity baseline from the session tail. Called at
    *  every settle and process exit — anything appended after this point was not us. */
-  private recordSessionTail(workerId: string): void {
+  private recordSessionTail(workerId: string, terminal = false): void {
     const worker = this.store.getWorker(workerId);
     if (!worker?.sessionFile) return;
-    const observation = observeSession(worker.sessionFile);
-    if (observation.lastEntryId) this.store.setSessionObservation(workerId, worker.sessionFile, observation.lastEntryId);
+    const observation = worker.agent === "codex" ? observeCodexSession(worker.sessionFile) : observeSession(worker.sessionFile);
+    if (!observation.lastEntryId || !observation.complete) return;
+    if (worker.agent === "codex" && !terminal && (IN_FLIGHT_STATES.has(worker.state) || worker.state === "lost")) {
+      if (worker.lastKnownEntryId) this.store.setSessionObservation(workerId, worker.sessionFile, codexRecoveryCursor(worker.lastKnownEntryId, observation.lastEntryId));
+      return;
+    }
+    this.store.setSessionObservation(workerId, worker.sessionFile, observation.lastEntryId);
   }
 
   /** Hands the event to the transport's persist-and-send (§11.3: EventLog seq first, then wire). */
@@ -2172,13 +2349,17 @@ export class WorkerManager {
     workerId: string,
     sessionFile?: string | null,
     afterEntryId?: string | null,
+    updateRunBaseline = true,
   ): void {
     if (!commandId) return; // internal launches (auto-resume) have no steward command
     const worker = this.store.getWorker(workerId);
     const file = sessionFile ?? worker?.sessionFile ?? null;
     // The tail id RIGHT NOW: recovery looks for the marker only after this entry, so a
     // marker from an earlier delivery of the same commandId (a redelivery) never counts.
-    const after = afterEntryId ?? (file ? observeSession(file).lastEntryId : worker?.lastKnownEntryId ?? null);
+    const after = worker?.agent === "codex"
+      ? afterEntryId ?? (file ? observeCodexSession(file).lastEntryId : null) ?? worker.lastKnownEntryId ?? null
+      : afterEntryId ?? (file ? observeSession(file).lastEntryId : worker?.lastKnownEntryId ?? null);
+    if (worker?.agent === "codex" && file && after && updateRunBaseline) this.store.setSessionObservation(workerId, file, after);
     this.onExpectMarker?.(commandId, { sessionFile: file, afterEntryId: after });
   }
 
@@ -2187,6 +2368,21 @@ export class WorkerManager {
    *  last entry the connector recorded. Runs under the worker's lock; the launch proceeds
    *  only when the session is free. */
   private async checkSessionBeforeRelaunch(worker: WorkerRow): Promise<void> {
+    if (worker.agent === "codex") {
+      if (!worker.sessionId || !worker.sessionFile) throw new CommandError("no_session", "Codex continuation requires the existing thread identity and record");
+      const observation = observeCodexSession(worker.sessionFile);
+      if (!observation.readable || !observation.complete) throw new CommandError("session_unavailable", "Codex session record is unavailable or incomplete");
+      const activity = externalCodexActivity(observation, worker.lastKnownEntryId);
+      if (!activity) return;
+      if (activity.partial) throw new CommandError("session_changed", "Codex session identity or content no longer matches its baseline");
+      const timestamp = activity.lastTimestamp ? Date.parse(activity.lastTimestamp) : NaN;
+      const modifiedAt = statSync(worker.sessionFile).mtimeMs;
+      const recent = [timestamp, modifiedAt].some(value => Number.isFinite(value) && Math.abs(this.now() - value) <= this.sessionInUseWindowMs);
+      if (!Number.isFinite(modifiedAt) || recent) throw new CommandError("session_in_use", "Codex session received recent external writes", true);
+      await this.emitEvent(worker.workerId, "external_activity", { entries: activity.entryCount, firstAt: activity.firstTimestamp, lastAt: activity.lastTimestamp, summary: activity.summary, changedFiles: activity.changedFiles });
+      this.store.setSessionObservation(worker.workerId, worker.sessionFile, observation.lastEntryId);
+      return;
+    }
     if (!worker.sessionFile) return;
     // Every agent's live pids (issue #17): the holders check is agent-agnostic.
     const live = [...this.adapters.values()].flatMap((a) => a.workerPids?.() ?? []).map((p) => p.pid);

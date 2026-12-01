@@ -110,7 +110,7 @@ export interface StartWorkerInput {
    *  independent review) — always a new session, never a resume of the old context. */
   freshReview?: boolean;
   /** Issue #17: which agent runs the task (hello.agents is the menu — e.g. 'claude-code').
-   *  Default 'pi'; a machine without the agent never sees the command. */
+   *  Omitted: retain the Thread's latest worker agent, otherwise codex. */
   agent?: string;
   /** The authorizing run: `user:<msgId>` / `evt:…` / `routine:…` (steward.md §7.1). */
   provenance: string;
@@ -215,7 +215,8 @@ export interface DispatcherDeps {
   spendStatusText: () => Promise<string>;
 }
 
-const DEFAULT_AGENT = "pi"; // ADR-0001 decision 3: pi first; Claude Code joins via issue #17 (hello.agents is the menu)
+const DEFAULT_AGENT = "codex"; // ADR-0013: new work defaults to Codex.
+const LEGACY_AGENT = "pi"; // Missing historical fields and old wire messages retain pi semantics.
 
 export class Dispatcher {
   readonly #deps: DispatcherDeps;
@@ -248,7 +249,7 @@ export class Dispatcher {
           // (PR #51 review finding 9).
           await this.#deps.sendCard(
             offlineAskCard(ask.input.repoRef, machineName, this.ledger.threads.get(existing.threadId)?.title ?? existing.threadId,
-              this.alternativeNames(ask.input.repoRef, ask.deviceId)),
+              this.alternativeNames(ask.input.repoRef, ask.deviceId, existing.agent || LEGACY_AGENT)),
             existing.threadId,
             `offline:${input.cmdId}`,
           );
@@ -274,22 +275,20 @@ export class Dispatcher {
     // Issue #17: the steward can target an agent (hello.agents is the menu) — but only
     // machines that actually have it are candidates; an honest refusal beats a command the
     // connector would bounce with unknown_agent.
-    const agent = input.agent ?? DEFAULT_AGENT;
-    const agentRows = repoRows.filter((row) => {
-      const machine = this.ledger.machines.get(row.deviceId);
-      return (machine?.agents.length ? machine.agents : [DEFAULT_AGENT]).includes(agent);
-    });
+    const previous = attach ? this.ledger.workers.latestOnThread(attach.threadId) : null;
+    const agent = input.agent ?? (previous ? previous.agent || LEGACY_AGENT : DEFAULT_AGENT);
+    const agentRows = repoRows.filter((row) => this.supportsAgent(row.deviceId, agent));
     if (agentRows.length === 0) {
       const listing = repoRows
         .map((row) => {
           const machine = this.ledger.machines.get(row.deviceId);
-          const agents = machine?.agents.length ? machine.agents : [DEFAULT_AGENT];
+          const agents = machine?.agents.length ? machine.agents : [LEGACY_AGENT];
           return `${machine?.name ?? row.deviceId}（${agents.join("、")}）`;
         })
         .join("；");
       return {
         kind: "refused",
-        reason: `有仓库「${input.repoRef}」的机器都没安装 ${agent}：${listing}。请换回已装的 agent，或让用户先安装再重连。`,
+        reason: `有仓库「${input.repoRef}」的机器都没安装 ${agent}：${listing}。请安装或修复该 agent 后重连（Codex CLI 至少 0.124.0，并在本机完成认证），或显式选择已安装的 pi / claude-code；不会自动回退。`,
       };
     }
     const candidates: MachineCandidate[] = agentRows.map((row) => {
@@ -314,7 +313,7 @@ export class Dispatcher {
           kind: "refused",
           reason:
             `机器「${input.machineHint}」上没有仓库「${input.repoRef}」` +
-            (agent !== DEFAULT_AGENT ? `或不支持 agent ${agent}` : "") +
+            `或不支持 agent ${agent}` +
             `。可用的机器：${candidates.map((c) => c.name).join("、")}。`,
         };
       case "ask_which": {
@@ -341,7 +340,7 @@ export class Dispatcher {
           created = true;
         }
         const offline = choice.kind === "ask_offline";
-        if (offline) this.ledger.offlineDispatches.create(input, thread.threadId, choice.deviceId);
+        if (offline) this.ledger.offlineDispatches.create({ ...input, agent }, thread.threadId, choice.deviceId);
         // `queued` here is the offline ask: continueThread parks the command HELD (issue #14,
         // protocol §7.3) instead of main's silent notAfter-null queue.
         const continuation = await this.continueThread(
@@ -570,9 +569,14 @@ export class Dispatcher {
   }
 
   /** Machine names (other than `except`) that currently register `repoRef` — the switch button's label. */
-  private alternativeNames(repoRef: string, except: string): string[] {
+  private supportsAgent(deviceId: string, agent: string): boolean {
+    const machine = this.ledger.machines.get(deviceId);
+    return !!machine && (machine.agents.length ? machine.agents : [LEGACY_AGENT]).includes(agent);
+  }
+
+  private alternativeNames(repoRef: string, except: string, agent: string): string[] {
     return [
-      ...new Set(this.ledger.repos.machinesHaving(repoRef).filter((r) => r.deviceId !== except).map((r) => r.deviceId)),
+      ...new Set(this.ledger.repos.machinesHaving(repoRef).filter((r) => r.deviceId !== except && this.supportsAgent(r.deviceId, agent)).map((r) => r.deviceId)),
     ].map((id) => this.ledger.machines.get(id)?.name ?? id);
   }
 
@@ -614,7 +618,8 @@ export class Dispatcher {
       return;
     }
     if (action === "switch_machine" && (offer.status === "offered" || offer.status === "waiting")) {
-      const rows = this.ledger.repos.machinesHaving(offer.input.repoRef).filter((r) => r.deviceId !== offer.deviceId);
+      const agent = offer.input.agent ?? worker.agent ?? LEGACY_AGENT;
+      const rows = this.ledger.repos.machinesHaving(offer.input.repoRef).filter((r) => r.deviceId !== offer.deviceId && this.supportsAgent(r.deviceId, agent));
       const candidates = [...new Set(rows.map((r) => r.deviceId))].map((id) => {
         const m = this.ledger.machines.get(id)!;
         return { deviceId: id, name: m.name, online: m.online, freeSlots: Math.max(0, m.maxWorkers - this.ledger.machines.runningCount(id)) };
@@ -623,7 +628,7 @@ export class Dispatcher {
         // Nothing to switch to (protocol §7.3): keep the held command untouched — the
         // owner can still wait — and say so instead of destroying the only dispatch.
         await this.#deps.sendText(
-          "暂时没有别的机器登记这个仓库，没法换。原任务仍扣着：点「等它上线」继续等，或「算了」撤回。",
+          "暂时没有别的机器登记这个仓库并支持所选 agent，没法换。原任务仍扣着：点「等它上线」继续等，或「算了」撤回。",
           threadId,
         );
         return;
@@ -659,7 +664,8 @@ export class Dispatcher {
   private async switchTo(offer: OfflineDispatchRow, deviceId: string): Promise<void> {
     // markSwitched/reopen never rewrite `choices`: the picker's buttons index into them.
     if (!this.ledger.offlineDispatches.markSwitched(offer.cmdId)) return;
-    const result = await this.startWorker({ ...offer.input, threadId: offer.threadId, newTitle: undefined,
+    const original = this.ledger.workers.byCommand(offer.cmdId);
+    const result = await this.startWorker({ ...offer.input, agent: offer.input.agent ?? original?.agent ?? LEGACY_AGENT, threadId: offer.threadId, newTitle: undefined,
       machineHint: deviceId, cmdId: `switch:${offer.cmdId}` });
     if (result.kind === "dispatched") {
       this.ledger.questions.close(`switch:${offer.cmdId}`, "已换机器");
@@ -814,7 +820,7 @@ export class Dispatcher {
         repoId,
         mode,
         prompt: fullPrompt,
-        ...(agent !== DEFAULT_AGENT ? { agent } : {}),
+        ...(agent !== LEGACY_AGENT ? { agent } : {}),
         ...(baseWorker ? { base: baseWorker.branch! } : {}),
       },
       // A held offline command cannot run on reconnect before the owner answers. Only the

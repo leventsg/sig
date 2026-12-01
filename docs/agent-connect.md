@@ -6,12 +6,20 @@ You are a coding agent running on a computer the owner wants to connect to an ex
 
 - Confirm this is the machine that will run coding agents. Ask for the existing Sig HTTPS URL and the local repository paths the owner wants to connect.
 - Check macOS or Linux, Node ≥ 22.18 (`node -v`), npm, and git. Background mode uses launchd on macOS and a systemd user service on Linux. For a container or a machine without a supported service manager, use foreground mode and explain that its terminal must stay open.
-- Check the intended local coding agent: pi (`pi --version`) is the default; installed Claude Code (`claude --version`) is also supported. These CLIs are separate from the connector. If missing, install the owner's chosen agent using its official instructions. Have the owner complete its login or provider setup directly, keeping credentials out of chat and logs. The cloud model key does not configure the local coding agent.
+- Check the intended local coding agent: Codex (`codex --version`, stable 0.124.0+) is the default for new Threads; pi (`pi --version`) and installed Claude Code (`claude --version`) can be selected explicitly. These CLIs are separate from the connector. If missing, install the owner's chosen agent using its official instructions. Have the owner complete its login or provider setup directly, keeping credentials out of chat and logs. The cloud model key does not configure the local coding agent.
 - If `sig` is already installed, run `sig status` first. Preserve a correct pairing. If it points to a different deployment, confirm the intended replacement before pairing again.
 - Check for `SIG_HOME` overrides without dumping the environment. A custom state directory cannot install the shared background service; resolve the intended setup or use `--foreground`.
 - Verify that the deployment URL is reachable. An unauthenticated `GET /app` returning 401 is expected. On a network where the URL is only reachable through a local HTTP proxy (filtered networks, mainland China), connect with `sig connect <url> <code> --proxy http://127.0.0.1:7890` — both channels (fetch, WebSocket), the connector's `git` calls, and worker children follow it, and the choice is stored so the background service needs no inherited environment. An `HTTPS_PROXY` already set in the shell is captured automatically; `sig doctor` diagnoses direct-vs-proxy reachability when things fail.
 
 Do not read credential stores or ask the owner to paste SERVER_KEY, model keys, login links, or device tokens into chat. Pairing needs a short-lived code, not the owner's permanent SERVER_KEY.
+
+### Codex setup
+
+Codex is the default for a new Thread (or one with no previous worker). Install the official CLI separately with `npm install --global @openai/codex`, check `codex --version` (**stable 0.124.0 or newer**), and complete `codex login` or your local provider setup in a terminal. Never paste authentication files or keys into chat. The connector detects installed agents when it starts; after installation or repair, run `sig restart` and check the machine's advertised agents. A missing, broken, or too-old Codex installation is not advertised as available.
+
+Explicit agent selection wins; otherwise an existing Thread keeps its latest worker's agent. Missing agent values on old workers remain pi. Machines must support the selected agent: if Codex is unavailable, install/repair it or explicitly choose pi or Claude Code; Sig never silently falls back. Codex uses its local default model/provider and profile; an explicit task model overrides only the model. Sig's cloud model configuration is separate.
+
+Review [write and read-only permissions](usage.md#local-coding-agents) with the owner before dispatching tasks.
 
 ## 1 · Install the connector
 
@@ -72,7 +80,7 @@ Keep the default `worktree` isolation unless the owner wants a different write p
 
 1. Run `sig status`. Confirm the intended deployment, installed/running service (or the live foreground process), and registered repositories. A saved pairing alone does not prove the WebSocket is connected.
 2. Check recent `sig logs -n 50` for a `welcomed` event and confirm the machine is **online** in the workspace's Machines page, with the expected repositories and agents. Fix repeated connection failures before continuing.
-3. Ask Sig in the workspace to run a small read-only task using **pi**, for example: “On this machine, use pi to summarize the README in this repository. Do not modify files.” Verify that the task returns a result and its session record opens. Claude Code's adapter does not support Sig's read-only mode; if only Claude Code is configured, report that the read-only check is pending rather than claiming it passed or silently dispatching a write-capable task.
+3. Ask Sig in the workspace to run a small read-only task using **Codex**, for example: “On this machine, use Codex to summarize the README in this repository. Do not modify files.” If the owner explicitly chose pi, use pi for this check instead. Verify that the task returns a result and its session record opens. Claude Code's adapter does not support Sig's read-only mode; if only Claude Code is configured, report that the read-only check is pending rather than claiming it passed or silently dispatching a write-capable task.
 
 Hand over the machine name, connected repositories, and the observed task result. Explain that the computer must stay awake and connected, and give the owner these management commands:
 

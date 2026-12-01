@@ -4,6 +4,12 @@
 
 本文定义 connector（用户机器上的守护进程）与 steward（Cloudflare Durable Object）之间的**传输、认证、配对、可靠投递与消息格式**。命令与事件的语义来自 [connector-pi.md](connector-pi.md)；本文只规定它们如何上线传输。steward 侧如何处理事件、更新记忆、通知用户，由另一份文档设计。
 
+## Codex 与 Agent 兼容补充
+
+[ADR-0013](../adr/0013-codex-app-server-workers.zh-CN.md) 接入 Codex App Server，沿用本协议现有 agent、sessionId、sessionFile 和不透明游标字段，无新增数据库结构或云端消息。connector 检测稳定版 Codex ≥0.124.0 后才在 `hello.agents` 声明能力。新事项默认 Codex；已有事项沿用最新 worker 的 agent，显式选择优先。旧 worker.agent 缺失、旧机器 agents 为空、旧 `start_worker` 消息缺 agent 时继续按 pi 解释，不能把兼容值改成新默认。Codex 等非 pi 派发明确携带所选 agent；pi 可省略该字段以兼容旧 connector，候选机器严格匹配能力；离线队列/换机/重试不降级 agent。
+
+Codex sessionId 是官方 thread ID，sessionFile 是本机 thread/start/resume 返回并持久化的路径，不接受云端提供任意文件路径。历史沿用受认证、仅内存中继与分片背压，raw 不进入云端表、普通日志或浏览器持久缓存。原生 marker 提供命令投递证据；不确定则 ambiguous、不自动重发，不承诺任意 tool 副作用严格恰好一次。权限和能力限制见 [使用说明](../usage.zh-CN.md#本地-coding-agent)。
+
 ## 1. 目标与非目标
 
 目标：
@@ -131,7 +137,7 @@ outbox(cmdId PK, deviceId, workerId?, cseq, kind, payload, notAfter?,
 
 ### 4.4 为什么不是恰好一次
 
-两端随时可能崩溃；恰好一次不可达。取舍：**命令至少送达一次、connector 按 `cmdId` 去重、无法判定时 connector 上报 `ambiguous` 而不是重发**；事件至少一次、按 `(workerId, seq)` 去重。结果在语义上等于恰好一次，且每种崩溃场景都有明确结局。
+两端随时可能崩溃；恰好一次不可达。取舍：**命令至少送达一次、connector 按 `cmdId` 去重、无法判定时 connector 上报 `ambiguous` 而不是重发**；事件至少一次、按 `(workerId, seq)` 去重。这会在投递不确定时防止自动重放命令；不保证 shell/tool 副作用严格恰好一次。
 
 ## 5. 认证与配对
 
@@ -255,7 +261,7 @@ connector 连接发浏览器类消息，或浏览器连接发 connector 类消�
 | `kind` | `args` | 说明 |
 |---|---|---|
 | `register_repo` | `path` | 已认证的 owner 网页动作。登记任意已有目录，返回其规范标识与探测到的 Git 能力。不改项目批准或写入策略。 |
-| `start_worker` | `threadId, repoId, mode, base?, prompt, images?, model?` | 对应 connector-pi.md §6.1；`repoId` 必须在 connector 的白名单里 |
+| `start_worker` | `threadId, repoId, mode, agent?, base?, prompt, images?, model?` | 对应 connector-pi.md §6.1；`repoId` 必须在 connector 的白名单里 |
 | `send` | `text, images?, intent` | `intent: now \| after \| auto` |
 | `interrupt` | `then?: { text }` | 中止，可选随后一条新指令 |
 | `resume` | `reason` | |

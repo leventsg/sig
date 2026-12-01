@@ -353,20 +353,69 @@ describe("the dispatch service: agent targeting (issue #17)", () => {
     fake.close();
   });
 
-  it("defaults to pi and omits the agent field (legacy connectors never see it)", async () => {
+  it("defaults new Threads to codex and sends its explicit wire agent", async () => {
     const fake = await pairFakeConnector("mac-studio", { run: null, autorun: false });
     await fake.connect();
     const outcome = await ownerStub().dispatchForTest({ prompt: "修个东西", repoRef: "repo-a", newTitle: "修东西" });
     expect(outcome).toMatchObject({ kind: "dispatched" });
     const [cmd] = await fake.waitForCmds(1);
-    expect(cmd!.args).not.toHaveProperty("agent");
+    expect(cmd!.args).toMatchObject({ agent: "codex" });
     const snap = await ownerStub().debugSnapshot();
-    expect(snap.threads[0]!.workers[0]!.agent).toBe("pi");
+    expect(snap.threads[0]!.workers[0]!.agent).toBe("codex");
+    fake.close();
+  });
+
+  it("refuses the new Codex default on pi-only and legacy empty-agent machines without creating work", async () => {
+    for (const agents of [["pi"], []]) {
+      const fake = await pairFakeConnector(`legacy-${agents.length}`, { run: null, autorun: false, agents });
+      await fake.connect();
+      const outcome = await ownerStub().dispatchForTest({ prompt: "修复", repoRef: "repo-a", newTitle: "Codex required" });
+      expect(outcome).toMatchObject({ kind: "refused" });
+      expect((outcome as { reason: string }).reason).toContain("codex");
+      expect((await ownerStub().debugSnapshot()).threads).toHaveLength(0);
+      expect(fake.cmds).toHaveLength(0);
+      fake.close();
+    }
+  });
+
+  it("explicit pi still works on legacy empty-agent machines and omits the wire agent", async () => {
+    const fake = await pairFakeConnector("legacy", { run: null, autorun: false, agents: [] });
+    await fake.connect();
+    const outcome = await ownerStub().dispatchForTest({ prompt: "修复", repoRef: "repo-a", newTitle: "legacy", agent: "pi" });
+    expect(outcome).toMatchObject({ kind: "dispatched" });
+    const [cmd] = await fake.waitForCmds(1);
+    expect(cmd!.args).not.toHaveProperty("agent");
+    fake.close();
+  });
+
+  it("continues existing pi Threads on pi when agent is omitted", async () => {
+    const fake = await pairFakeConnector("legacy-pi", { run: null, autorun: false });
+    await fake.connect();
+    const first = await ownerStub().dispatchForTest({ prompt: "第一棒", repoRef: "repo-a", newTitle: "旧事项", agent: "pi" });
+    const threadId = (first as { threadId: string }).threadId;
+    await fake.waitForCmds(1);
+    const next = await ownerStub().dispatchForTest({ prompt: "继续", repoRef: "repo-a", threadId, freshReview: true });
+    expect(next).toMatchObject({ kind: "dispatched" });
+    const cmds = await fake.waitForCmds(2);
+    expect(cmds[1]!.args).not.toHaveProperty("agent");
+    expect((await ownerStub().debugSnapshot()).threads[0]!.workers.every((w) => w.agent === "pi")).toBe(true);
+    fake.close();
+  });
+
+  it("retains the latest worker agent when the next request omits agent, including a fresh review", async () => {
+    const fake = await pairFakeConnector("multi", { run: null, autorun: false, agents: ["pi", "codex", "claude-code"] });
+    await fake.connect();
+    const first = await ownerStub().dispatchForTest({ prompt: "第一棒", repoRef: "repo-a", newTitle: "沿用", agent: "claude-code" });
+    const threadId = (first as { threadId: string }).threadId;
+    const next = await ownerStub().dispatchForTest({ prompt: "独立评审", repoRef: "repo-a", threadId, freshReview: true });
+    expect(next).toMatchObject({ kind: "dispatched" });
+    const cmds = await fake.waitForCmds(2);
+    expect(cmds[1]!.args).toMatchObject({ agent: "claude-code" });
     fake.close();
   });
 
   it("refuses honestly when no machine with the repo has the agent installed", async () => {
-    const fake = await pairFakeConnector("mac-studio", { run: null, autorun: false }); // pi only
+    const fake = await pairFakeConnector("mac-studio", { run: null, autorun: false, agents: ["pi"] }); // pi only
     await fake.connect();
     const outcome = await ownerStub().dispatchForTest({
       prompt: "用 Claude Code 修个东西",
@@ -389,7 +438,7 @@ describe("the dispatch service: agent targeting (issue #17)", () => {
       agents: ["pi", "claude-code"],
     });
     await fake.connect();
-    const first = await ownerStub().dispatchForTest({ prompt: "第一段：pi 先跑", repoRef: "repo-a", newTitle: "接力" });
+    const first = await ownerStub().dispatchForTest({ prompt: "第一段：pi 先跑", repoRef: "repo-a", newTitle: "接力", agent: "pi" });
     expect(first).toMatchObject({ kind: "dispatched" });
     const leg1Id = (first as { workerId: string }).workerId;
     const [cmd1] = await fake.waitForCmds(1);

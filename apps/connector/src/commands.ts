@@ -2,6 +2,7 @@
 // commands at hello, so the connector must dedup on cmdId and answer `duplicate` with the
 // original result. A row stuck in `sending` across a restart is undecidable → `ambiguous`.
 import type { DatabaseSync } from "node:sqlite";
+import { inspectCodexCommandDelivery } from "./codex-session.ts";
 import { inspectCommandDelivery } from "./session-observation.ts";
 
 export type CommandState = "accepted" | "sending" | "done" | "failed" | "ambiguous";
@@ -89,12 +90,12 @@ export class CommandLog {
   reconcileCrashed(): Array<CommandRecord & { recovery: "delivered" | "not_delivered" | "ambiguous" }> {
     const rows = this.db
       .prepare(
-        `SELECT cmdId, state, result, kind, workerId, sessionFile, afterEntryId, markerExpected
-         FROM command WHERE state IN ('accepted', 'sending')`,
+        `SELECT c.cmdId, c.state, c.result, c.kind, c.workerId, c.sessionFile, c.afterEntryId, c.markerExpected, w.agent AS workerAgent, w.sessionId AS workerSessionId
+         FROM command c LEFT JOIN worker w ON w.workerId = c.workerId WHERE c.state IN ('accepted', 'sending')`,
       )
       .all() as Array<{
         cmdId: string; state: CommandState; result: string | null; kind: string | null; workerId: string | null;
-        sessionFile: string | null; afterEntryId: string | null; markerExpected: number;
+        sessionFile: string | null; afterEntryId: string | null; markerExpected: number; workerAgent: string | null; workerSessionId: string | null;
       }>;
     return rows.map((row) => {
       let recovery: "delivered" | "not_delivered" | "ambiguous" = "ambiguous";
@@ -102,7 +103,10 @@ export class CommandLog {
         // The handler never started: nothing was sent to the agent.
         recovery = "not_delivered";
       } else if (row.markerExpected === 1) {
-        recovery = inspectCommandDelivery(row.sessionFile, row.cmdId, row.afterEntryId);
+        const native = row.workerAgent === "codex" || row.afterEntryId?.startsWith("codex-");
+        recovery = native
+          ? inspectCodexCommandDelivery(row.sessionFile, row.cmdId, row.afterEntryId, row.workerSessionId ?? undefined)
+          : inspectCommandDelivery(row.sessionFile, row.cmdId, row.afterEntryId);
       } else if (row.kind !== null && WRITE_AHEAD_KINDS.has(row.kind)) {
         // The write-ahead invariant: for these kinds the marker expectation is armed before
         // ANY write to pi, so an unarmed row at crash time proves nothing was written.

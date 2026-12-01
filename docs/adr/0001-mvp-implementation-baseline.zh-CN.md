@@ -1,5 +1,7 @@
 # ADR-0001：MVP 实现基线
 
+决策 3 由 [ADR-0013](0013-codex-app-server-workers.zh-CN.md) 修订：接入 Codex App Server，新事项默认使用 Codex；保留已有 worker 与旧数据的 pi 兼容语义。
+
 状态：已接受（2026-10-15）。决策 4、7、12 由 [ADR-0002](0002-pip-web-workspace.md)（Pip 网页工作台）修订。决策 4、7–9、12 又被 [ADR-0003](0003-web-entry-local-sessions.md) 针对网页入口与本地 worker 会话范围（已实现）进一步修订。
 
 背景：spike 阶段收尾（[spike-conclusions.md](../spike-conclusions.md)）。真实实现开始前，[spec](../spec.md) 和[设计文档](../design/)遗留的开放选择在一次评审中定案。设计文档与 spike 实测结果冲突时，以 spike 为准。

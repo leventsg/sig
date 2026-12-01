@@ -4,6 +4,14 @@ Status: draft v0.1. Based on: [product spec](../spec.md), [pi integration resear
 
 This document designs only **how the connector (the daemon running on the user's machine) manages and drives pi workers**, plus the boundary the connector exposes outward (commands and events). The steward side (memory, routing, and task handling in the Durable Object) is designed in a separate document; the transport protocol between the connector and the DO is covered in [connector-do-protocol.md](connector-do-protocol.md).
 
+## Codex App Server implementation addendum
+
+The RPC/extension details below remain pi-specific. Codex now uses a separate `CodexAdapter`; see [ADR-0013](../adr/0013-codex-app-server-workers.md) and [usage](../usage.md#local-coding-agents). New Threads default to Codex; existing Threads inherit their latest worker's agent, with explicit selection taking priority. Missing legacy worker agents, empty legacy machine capabilities and old start_worker messages without an agent remain pi-compatible. Dispatch, offline switching and retries strictly check the selected agent's capabilities, with no silent fallback.
+
+Each Codex worker runs standard stdio `codex app-server`: initialize → initialized, thread/start or thread/resume, then turn/start/steer/interrupt. Persist the official thread ID/absolute record path before delivering a task. Each turn obtains a structured final report through an output schema, without pi extensions or a report MCP tool. Recovery uses native user markers `[sig.command:<id>]`, integrity cursors and an assessment continuation, never replaying the original command. Invalid stdout JSONL/UTF-8 is a protocol error, unlike pi's log-and-drop policy below.
+
+Write tasks use full access and never approvals; read-only thread/turn sandboxes also disable external tool entry points, as detailed in the ADR. Native records are read-only inputs; summary/full history uses the existing on-demand relay, remains readable after process exit, requires an online machine and preserves unknown raw entries. Capabilities are steer/interrupt/resume/history/readonly/structuredReport=true and images/followUp=false. Existing locks and file-activity checks are not an OS-wide cross-app lock; markers do not guarantee exactly-once arbitrary side effects.
+
 ## 1. Goals and non-goals
 
 Goals:
@@ -13,9 +21,9 @@ Goals:
 3. Reliably derive an outcome for every run: completed / blocked / needs decision / error / aborted / unreported.
 4. After a machine reboot, a connector crash, a pi crash, or a network outage, workers can be reconciled and automatically resumed.
 5. Control resources: concurrency, memory, orphan processes.
-6. Keep the `AgentAdapter` boundary narrow enough that plugging in Claude Code or Codex later does not overturn it.
+6. Keep the `AgentAdapter` boundary narrow enough to support pi, Claude Code and Codex without changing the shared lifecycle.
 
-Non-goals (MVP): parallel splitting and comparison-based collaboration; monitoring pi sessions the user started manually (only detect and report external changes, see §10); Windows; agent implementations other than pi; the steward-side memory design.
+Non-goals (MVP): parallel splitting and comparison-based collaboration; monitoring pi sessions the user started manually (only detect and report external changes, see §10); Windows; the steward-side memory design.
 
 ## 2. Overall structure
 

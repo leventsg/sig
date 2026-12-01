@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   configureAndBind,
   connectAndHello,
+  CODEX_TEST_AGENT,
   ownerStub,
   pairDevice,
   resetLedgerState,
@@ -28,7 +29,7 @@ async function connectMachine() {
     ...(await connectAndHello(deviceId, token, 1, {
       bootId: "boot-a",
       machine: { name: "mac-studio", memTotalMB: 65536, memFreeMB: 31000 },
-      agents: [{ kind: "pi", version: "1.2.0", capabilities: { steer: true } }],
+      agents: [{ kind: "pi", version: "1.2.0", capabilities: { steer: true } }, CODEX_TEST_AGENT],
       repos: [{ repoId: "/srv/repo-a", name: "repo-a", path: "/srv/repo-a", defaultBranch: "main", remote: "git@example:repo-a.git" }],
       limits: { maxWorkers: 4, running: 0 },
     })),
@@ -59,11 +60,11 @@ async function reconnectWithSnapshot(
   connEpoch: number,
   workers: Array<Record<string, unknown>>,
 ) {
-  return connectAndHello(deviceId, token, connEpoch, { bootId: "boot-b", workers });
+  return connectAndHello(deviceId, token, connEpoch, { bootId: "boot-b", agents: [CODEX_TEST_AGENT], workers });
 }
 
 function snapshotEntry(workerId: string, state: string, lastSeq: number) {
-  return { workerId, agent: "pi", state, lastSeq, sessionId: workerId, lastOutcome: "" };
+  return { workerId, agent: "codex", state, lastSeq, sessionId: workerId, lastOutcome: "" };
 }
 
 /** Polls the debug snapshot until the predicate holds (events/hello reduce asynchronously). */

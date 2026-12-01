@@ -254,6 +254,12 @@ export function connect(token: string | null): Promise<Response> {
   return SELF.fetch("https://example.com/agents/steward/owner?role=connector", { headers });
 }
 
+export const CODEX_TEST_AGENT = {
+  kind: "codex",
+  version: "0.172.0-test",
+  capabilities: { steer: true, followUp: false, interrupt: true, resume: true, history: true, images: false, structuredReport: true, readonly: true },
+};
+
 export function helloPayload(deviceId: string, connEpoch: number, overrides: Record<string, unknown> = {}) {
   return {
     t: "hello",
@@ -377,7 +383,7 @@ export class FakeConnector {
   /** Carried in hello (protocol §6.1): set per simulated connector boot. */
   bootId = "boot-1";
   /** hello.agents kinds (issue #17): what this machine claims to have installed. */
-  agents: string[] = ["pi"];
+  agents: string[] = ["pi", "codex"];
   /** Full workers snapshot for hello.workers (reconciliation input, issue #12). */
   workers: Array<Record<string, unknown>> = [];
   /** Scripted L3 history (issue #23): entries replayed as windowed chunks on history_req. */
@@ -435,7 +441,7 @@ export class FakeConnector {
     const caps = (kind: string) =>
       kind === "claude-code"
         ? { steer: false, followUp: false, interrupt: true, resume: true, history: false, images: false, structuredReport: true, readonly: false }
-        : { steer: true, followUp: true, interrupt: true, resume: true, history: true, images: true, structuredReport: true, readonly: true };
+        : { steer: true, followUp: kind !== "codex", interrupt: true, resume: true, history: true, images: kind !== "codex", structuredReport: true, readonly: true };
     return {
       bootId: this.bootId,
       ...(this.directoryBrowse ? { capabilities: { directoryBrowse: true } } : {}),

@@ -55,7 +55,7 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   const { previous } = input;
   if (!previous) return { action: "new_session", from: null, reason: "agent_switch" };
   if (input.freshReview) return { action: "new_session", from: previous, reason: "fresh_review" };
-  if (previous.agent !== input.next.agent) return { action: "new_session", from: previous, reason: "agent_switch" };
+  if ((previous.agent || "pi") !== input.next.agent) return { action: "new_session", from: previous, reason: "agent_switch" };
   if (previous.deviceId !== input.next.deviceId) return { action: "new_session", from: previous, reason: "machine_switch" };
   if (!resumableSession(previous)) return { action: "new_session", from: previous, reason: "session_unusable" };
   if (previous.repoId !== null && input.next.repoId !== null && previous.repoId !== input.next.repoId) {

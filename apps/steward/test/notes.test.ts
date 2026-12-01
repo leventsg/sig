@@ -13,6 +13,7 @@ import { PROJECT_CAP_PER_REPO, RESIDENT_CAP, renderChangeReports, retentionScore
 import {
   configureAndBind,
   connectAndHello,
+  CODEX_TEST_AGENT,
   messageEvent,
   modelRequests,
   ownerStub,
@@ -638,6 +639,7 @@ describe("notes in conversation (issue #18, steward.md §4.1/§4.3, spec §10.3)
   it("project notes come back with get_thread for the repos it involves", async () => {
     const { deviceId, token } = await pairDevice("mac-studio");
     await connectAndHello(deviceId, token, 1, {
+      agents: [CODEX_TEST_AGENT],
       repos: [{ repoId: "/srv/repo-a", name: "repo-a", path: "/srv/repo-a", defaultBranch: "main", remote: "git@example:repo-a.git" }],
     });
     const outcome = await ownerStub().dispatchForTest({ prompt: "修个东西", repoRef: "repo-a", newTitle: "修个东西" });

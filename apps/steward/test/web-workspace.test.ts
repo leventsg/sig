@@ -94,10 +94,10 @@ describe("the snapshot", () => {
     const workspace = await get();
     expect(workspace.threads).toHaveLength(1);
     expect(workspace.threads[0]).toMatchObject({ id: threadId, title: "Fix the login redirect loop", machine: "mac-studio" });
-    expect(workspace.threads[0]!.workers[0]).toMatchObject({ agent: "pi", machine: "mac-studio" });
+    expect(workspace.threads[0]!.workers[0]).toMatchObject({ agent: "codex", machine: "mac-studio" });
     expect(workspace.threads[0]!.timeline.map((entry) => entry.kind)).toContain("dispatch");
     expect(workspace.machines).toEqual([
-      expect.objectContaining({ name: "mac-studio", online: true, agents: ["pi"], repos: ["repo-a"], slots: expect.objectContaining({ running: 1 }) }),
+      expect.objectContaining({ name: "mac-studio", online: true, agents: ["pi", "codex"], repos: ["repo-a"], slots: expect.objectContaining({ running: 1 }) }),
     ]);
     fake.close();
   });

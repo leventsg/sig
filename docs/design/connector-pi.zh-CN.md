@@ -4,6 +4,14 @@
 
 本文只设计**connector（用户机器上的守护进程）如何管理与驱动 pi worker**，以及 connector 对外的边界（命令与事件）。steward 侧（Durable Object 中的记忆、路由与任务处理）另文设计；connector 与 DO 之间的传输协议见 [connector-do-protocol.md](connector-do-protocol.md)。
 
+## Codex App Server 实现补充
+
+本文后续 RPC/扩展细节仍针对 pi。Codex 已通过独立 `CodexAdapter` 接入，见 [ADR-0013](../adr/0013-codex-app-server-workers.zh-CN.md) 和[使用说明](../usage.zh-CN.md#本地-coding-agent)。新事项默认 Codex；已有事项沿用最新 worker 的 agent，显式选择优先。旧 worker 缺 agent、旧机器空能力和未带 agent 的旧 start_worker 保留 pi 兼容值。派发、离线换机和重试均严格检查所选 agent 能力，不自动回退。
+
+Codex 每个 worker 使用标准 stdio `codex app-server`，执行 initialize → initialized、thread/start 或 thread/resume、turn/start/steer/interrupt。先持久化官方 thread ID/绝对记录路径再发任务；逐 turn 通过 output schema 取得最终结构化报告，不注入 pi 扩展或 report MCP。恢复使用原生 user marker `[sig.command:<id>]`、完整性游标与评估式续接，不重放原命令。stdout 非法 JSONL/UTF-8 属协议错误，不能套用 pi 的“记录后忽略”策略。
+
+写任务完整访问、never 审批；只读 thread/turn 沙箱加外部入口禁用，细节见 ADR。原生记录只读，summary/full 经既有中继按需传输；进程退出仍可读，离线不可读，未知记录保留 raw。能力为 steer/interrupt/resume/history/readonly/structuredReport=true，images/followUp=false。现有锁与文件活动检查不是跨应用 OS 级锁，marker 不保证任意副作用恰好一次。
+
 ## 1. 目标与非目标
 
 目标：
@@ -13,9 +21,9 @@
 3. 为每次运行可靠地裁定结局：completed / blocked / needs decision / error / aborted / unreported。
 4. 机器重启、connector 崩溃、pi 崩溃或断网后，worker 可对账并自动恢复。
 5. 管好资源：并发、内存、孤儿进程。
-6. 保持 `AgentAdapter` 边界足够窄，让以后接入 Claude Code 或 Codex 不推翻它。
+6. 保持 `AgentAdapter` 边界足够窄，支持 pi、Claude Code 和 Codex，而不推翻共同生命周期。
 
-非目标（MVP）：并行拆分与对比式协作；监控用户手动启动的 pi 会话（只检测并汇报外部变更，见 §10）；Windows；pi 以外的 agent 实现；steward 侧记忆设计。
+非目标（MVP）：并行拆分与对比式协作；监控用户手动启动的 pi 会话（只检测并汇报外部变更，见 §10）；Windows；steward 侧记忆设计。
 
 ## 2. 总体结构
 

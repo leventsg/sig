@@ -39,7 +39,7 @@ export interface StartSpec {
   /** §6.3/§10 recovery evidence: fires exactly once after get_state answers and BEFORE the
    *  prompt is sent — with the session file and its current tail entry id (null file when
    *  the agent reports none), so a crash anywhere past this point stays decidable. */
-  onSession?: (sessionFile: string | null, lastKnownEntryId: string | null) => void;
+  onSession?: (sessionFile: string | null, lastKnownEntryId: string | null, metadata?: { sessionId?: string }) => void;
   /** approveProject (§13): the repo's local trust flag — pi runs with --approve. Never
    * taken from the command; set by the WorkerManager from the LocalStore's repo row. */
   approveProject?: boolean;
@@ -50,6 +50,8 @@ export interface StartSpec {
    *  resume with it instead of deriving a fresh one. Pi ignores it — its session id IS the
    *  workerId, so first start and resume share one flag. */
   resumeSessionId?: string;
+  /** Native record already bound to this worker, for conservative Codex continuation checks. */
+  resumeSessionFile?: string;
 }
 
 export interface WorkerHandle {

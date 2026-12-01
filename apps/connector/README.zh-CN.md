@@ -6,7 +6,7 @@
 
 [English](README.md) · 简体中文
 
-`@alexlikevibe/sig` 会安装 `sig` 命令。Sig 是部署在你 Cloudflare 账号里的个人智能体（personal agent）；connector 运行在 macOS 或 Linux 电脑上，把这台电脑接入 Sig。它保持到你部署地址的 WebSocket 连接，启动本地的 pi、Claude Code 等 coding agent，并把进展回传给个人智能体。
+`@alexlikevibe/sig` 会安装 `sig` 命令。Sig 是部署在你 Cloudflare 账号里的个人智能体（personal agent）；connector 运行在 macOS 或 Linux 电脑上，把这台电脑接入 Sig。它保持到你部署地址的 WebSocket 连接，启动本地的 Codex、pi、Claude Code 等 coding agent，并把进展回传给个人智能体。
 
 Connector 只主动发起出站连接，不需要在电脑上开放入站端口。
 
@@ -16,7 +16,17 @@ Connector 只主动发起出站连接，不需要在电脑上开放入站端口�
 - Node.js 22.18 或更新版本
 - npm 7 或更新版本
 - 已部署的 Sig 工作台
-- 已单独安装并完成认证的本地 coding agent，例如 pi 或 Claude Code
+- 已单独安装并完成认证的本地 coding agent，默认使用 Codex，也可选择 pi 或 Claude Code
+
+## 本地 agent
+
+新事项（或没有历史 worker 的事项）默认使用 Codex。另行安装官方 CLI：`npm install --global @openai/codex`，检查 `codex --version`（**稳定版 0.124.0 或更新版本**），并在终端完成 `codex login` 或本机服务商配置。不要把认证文件或 key 粘贴到聊天中。connector 在启动时检测已安装的 agent；安装或修复后运行 `sig restart`，检查机器上报的 agent。缺失、损坏或版本过旧的 Codex 不会被上报为可用。
+
+显式选择 agent 优先；否则已有事项沿用最新 worker 的 agent。旧 worker 缺失 agent 值时仍按 pi 处理。机器必须支持所选 agent：Codex 不可用时，安装/修复它，或显式选择 pi、Claude Code；Sig 不会静默回退。Codex 使用本机默认模型、服务商和 profile；显式任务模型只覆盖模型。Sig 的云端模型配置独立。
+
+Codex 写任务使用 `danger-full-access` 和 `never` 审批策略；worktree 隔离用于分离 Git 改动，不是安全沙箱。只读任务在 thread 和 turn 上均强制 `read-only` 沙箱，同时关闭有效配置中的 MCP server、Apps、插件、外部执行功能、网页搜索和 notify hook（包括所选 profile 的工具开关），保留本机模型/服务商。`approveProject` 仅用于 pi，不限制 Codex 写权限。Codex 支持运行中改向、中断、会话续接及结构化最终报告；暂不支持图片输入或原生排队 follow-up。不支持的能力会明确拒绝或使用 connector 已声明的延后投递行为。
+
+Codex 原生会话记录留在本机。summary/full 历史经认证中继按需读取，agent 进程退出后仍可读取，但机器必须在线。未知记录保留原文；不建立云端档案或浏览器持久缓存。记录缺失和无效游标明确报错。恢复沿用同一官方 Codex thread，检查原生投递 marker 和记录完整性，不自动重放不确定的投递。这不保证 shell/tool 副作用严格 exactly-once，也不是防止其他 Codex 应用访问会话的 OS 级锁。恢复观察上限 64 MiB；full 历史对超过约 256 MiB 的单条记录明确拒绝而非截断。
 
 ## 安装
 

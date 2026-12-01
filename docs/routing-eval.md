@@ -137,3 +137,16 @@ signals (reply routing, a titled mention) short-circuit, the confidence gate blo
 without `routing`/with `medium` and dispatches on `high` — including the signal-2 exemption:
 an attach right after find_threads answered `explicit` for that thread needs no `routing`
 (review #48 finding 1) — and the scorer's verdict table.
+
+### Codex worker-default validation, 2026-11-30
+
+After the ADR-0013 dispatch/tool-description change, the full 106-case run on the
+unchanged `deepseek-flash` steward model passed all gates: 92 pass + 1 text-ask,
+wrong-route 1/106 (0.94%), missed-ask 0/11, unnecessary-ask 12/95 (12.63%), no
+errors. The eval machine explicitly advertises pi and Codex; existing seeded pi
+workers remain pi. Command: `pnpm --filter @alexlikevibe/steward eval:routing`.
+The ad-hoc result is `apps/steward/eval/results/2026-11-30132201.json` (ignored
+local artifact). The earlier pre-change run `2026-11-30125947.json` failed the
+missed-ask gate (1/11); it is not counted as a passing acceptance run. This eval
+does not certify live connector, browser or Linux integration; see the
+[phase-five record](superpowers/plans/2026-11-26-codex-app-server.md).

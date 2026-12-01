@@ -45,6 +45,12 @@ function decode(value: string | undefined): Cursor {
   }
 }
 
+/** Byte position of an opaque full-read cursor, for format-specific integrity envelopes. */
+export function fullSessionPosition(value: string): { byte: number; ino?: number } {
+  const cursor = decode(value);
+  return { byte: cursor.byte, ino: cursor.ino };
+}
+
 interface Line {
   text: string;
   /** Byte offset of the first character of the line. */
@@ -56,7 +62,7 @@ interface Line {
 }
 
 /** Lines from `start`, each held whole (one record) but never the file. Linear in the line's length. */
-async function* lines(path: string, start: number): AsyncGenerator<Line> {
+export async function* sessionLines(path: string, start: number): AsyncGenerator<Line> {
   const stream = createReadStream(path, { start });
   const parts: Buffer[] = [];
   let length = 0;
@@ -98,7 +104,12 @@ const isHighSurrogate = (unit: number): boolean => unit >= 0xd800 && unit <= 0xd
  * the beginning). Reading stops when the page budget is spent, the end of the file is reached,
  * or the last line is still being written; `done` says which of the first two it was.
  */
-export async function readFullSessionHistory(path: string, since: string | undefined, maxBytes: number): Promise<HistoryPage> {
+export interface FullSessionReadOptions {
+  /** Optional integrity observer for each complete source line, before fragmentation. */
+  onLine?: (line: Line) => void;
+}
+
+export async function readFullSessionHistory(path: string, since: string | undefined, maxBytes: number, options: FullSessionReadOptions = {}): Promise<HistoryPage> {
   const start = decode(since);
   let info;
   try {
@@ -119,8 +130,9 @@ export async function readFullSessionHistory(path: string, since: string | undef
   let cursor = since ?? encode({ byte: 0, offset: 0, ino });
   let budget = maxBytes - PAGE_OVERHEAD;
 
-  for await (const line of lines(path, start.byte)) {
+  for await (const line of sessionLines(path, start.byte)) {
     if (!line.terminated) break; // a writer is mid-append; the next read picks it up whole
+    options.onLine?.(line);
     if (line.text.trim() === "") {
       cursor = encode({ byte: line.next, offset: 0, ino });
       continue;

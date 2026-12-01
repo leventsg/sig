@@ -3,7 +3,7 @@
 // telling the agent's current branch from the ones it left behind. No DOM here — session.js draws
 // what this describes, and is checked as shipped in ui-modules.test.ts.
 import { describe, expect, it } from "vitest";
-import { branchOf, callSummary, clip, createAssembler, describeRecord, imageSrc, inputRows, placeOf, pretty } from "../ui/session-model.js";
+import { branchOf, callSummary, clip, createAssembler, createRecordDescriber, describeRecord, imageSrc, inputRows, placeOf, pretty } from "../ui/session-model.js";
 
 const fragments = (id: string, text: string, size: number) => {
   const out: Array<{ id: string; fragment: { data: string; offset: number; total: number } }> = [];
@@ -53,7 +53,7 @@ describe("reassembling a recorded entry", () => {
 
   it("reports an entry that is not JSON as unreadable, and carries on with the next", () => {
     const assembler = createAssembler();
-    expect(assembler.push({ id: "L0", fragment: { data: "this is not json", offset: 0, total: 16 } })).toEqual({ error: "parse" });
+    expect(assembler.push({ id: "L0", fragment: { data: "this is not json", offset: 0, total: 16 } })).toEqual({ error: "parse", json: "this is not json" });
     expect(assembler.push({ id: "L20", fragment: { data: '{"ok":true}', offset: 0, total: 11 } })).toEqual({ record: { ok: true } });
   });
 
@@ -246,4 +246,298 @@ describe("showing values", () => {
       null,
     ]) expect(imageSrc(bad as never), JSON.stringify(bad)).toBeNull();
   });
+});
+
+// Native shapes from Codex rust-v0.124.0 protocol.rs/models.rs.
+describe('reading Codex native records', () => {
+  const native = (type: string, payload: unknown) => ({ timestamp: '2026-11-30T00:00:00Z', type, payload });
+  const message = (role: string, text: string) =>
+    native('response_item', {
+      type: 'message',
+      role,
+      content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }],
+    });
+  it('recognizes native header, context, messages and unknown fields without pi branches', () => {
+    const header = describeRecord(
+      native('session_meta', { id: 'thread-native', cwd: '/repo', cli_version: '0.124.0' }),
+    );
+    expect(header.agent).toBe('codex');
+    expect(header.id).toBe(null);
+    expect(header.blocks[0]).toMatchObject({ t: 'meta', kind: 'session', title: '/repo' });
+    expect(describeRecord(message('user', '你好🙂')).blocks[0]).toEqual({ t: 'text', role: 'user', text: '你好🙂' });
+    expect(
+      describeRecord(native('turn_context', { turn_id: 'turn-1', model: 'chosen-model', cwd: '/repo' })),
+    ).toMatchObject({ agent: 'codex', model: 'chosen-model' });
+    expect(header.blocks.some((b: any) => b.t === 'raw' && b.json.includes('thread-native'))).toBe(true);
+    const reader = createRecordDescriber();
+    reader.describe(native('session_meta', { id: 'thread' }));
+    const unknown = reader.describe({
+      type: 'message',
+      parentId: 'pi-parent',
+      id: 'pi-looking',
+      payload: { future: '<script>' },
+    });
+    expect(unknown.agent).toBe('codex');
+    expect(unknown.parentId).toBe(null);
+    expect(branchOf([unknown]).forked).toBe(false);
+    expect(unknown.blocks[0]).toMatchObject({ t: 'raw' });
+  });
+  it('shows reasoning, arguments, results, compaction, usage and errors with full raw inspection', () => {
+    const reasoning = describeRecord(
+      native('response_item', {
+        type: 'reasoning',
+        summary: [{ type: 'summary_text', text: 'checking' }],
+        encrypted_content: 'encrypted',
+      }),
+    );
+    expect(reasoning.blocks[0]).toMatchObject({ t: 'thinking', text: 'checking' });
+    const call = describeRecord(
+      native('response_item', {
+        type: 'function_call',
+        call_id: 'call-1',
+        name: 'exec_command',
+        arguments: '{"command":"git status"}',
+      }),
+    );
+    expect(call.blocks[0]).toMatchObject({
+      t: 'tool_call',
+      callId: 'call-1',
+      name: 'exec_command',
+      input: { command: 'git status' },
+    });
+    const result = describeRecord(
+      native('response_item', {
+        type: 'function_call_output',
+        call_id: 'call-1',
+        output: [{ type: 'output_text', text: 'clean' }],
+      }),
+    );
+    expect(result.blocks[0]).toMatchObject({ t: 'tool_result', callId: 'call-1', text: 'clean' });
+    expect(describeRecord(native('compacted', { message: 'retained summary' })).blocks[0]).toMatchObject({
+      t: 'meta',
+      kind: 'compaction',
+      detail: 'retained summary',
+    });
+    expect(
+      describeRecord(native('event_msg', { type: 'token_count', info: { total_token_usage: { total_tokens: 42 } } }))
+        .blocks[0],
+    ).toMatchObject({ t: 'meta', kind: 'usage' });
+    expect(describeRecord(native('event_msg', { type: 'error', message: '401 unavailable' })).blocks[0]).toMatchObject({
+      t: 'meta',
+      kind: 'error',
+      detail: '401 unavailable',
+    });
+  });
+  it('pairs dual-format messages once per turn while retaining every original raw record', () => {
+    const reader = createRecordDescriber();
+    const blocks: any[] = [];
+    for (const id of ['turn-a', 'turn-b']) {
+      blocks.push(...reader.describe(native('event_msg', { type: 'task_started', turn_id: id })).blocks);
+      blocks.push(...reader.describe(native('event_msg', { type: 'user_message', message: 'same request' })).blocks);
+      blocks.push(...reader.describe(message('user', 'same request')).blocks);
+      blocks.push(...reader.describe(message('assistant', 'same reply')).blocks);
+      blocks.push(...reader.describe(native('event_msg', { type: 'agent_message', message: 'same reply' })).blocks);
+    }
+    expect(blocks.filter((b) => b.t === 'text' && b.role === 'user')).toHaveLength(2);
+    expect(blocks.filter((b) => b.t === 'text' && b.role === 'assistant')).toHaveLength(2);
+    expect(blocks.filter((b) => b.t === 'raw')).toHaveLength(10);
+  });
+  it('does not collapse legitimately repeated messages within a turn and resets on reload', () => {
+    const reader = createRecordDescriber();
+    const a = reader.describe(message('user', 'repeat'));
+    const b = reader.describe(message('user', 'repeat'));
+    const c = reader.describe(native('event_msg', { type: 'user_message', message: 'repeat' }));
+    const d = reader.describe(native('event_msg', { type: 'user_message', message: 'repeat' }));
+    expect([a, b, c, d].flatMap((x) => x.blocks).filter((x: any) => x.t === 'text')).toHaveLength(2);
+    reader.reset();
+    expect(reader.describe(message('user', 'repeat')).blocks.some((b: any) => b.t === 'text')).toBe(true);
+  });
+  it('links call/result IDs across incremental fragments and deduplicates event representations', () => {
+    const reader = createRecordDescriber(),
+      assembler = createAssembler();
+    const records = [
+      native('response_item', {
+        type: 'function_call',
+        call_id: 'c1',
+        name: 'shell',
+        arguments: '{"command":"echo <x>"}',
+      }),
+      native('event_msg', { type: 'exec_command_begin', call_id: 'c1', command: ['echo', '<x>'], cwd: '/repo' }),
+      native('event_msg', { type: 'exec_command_end', call_id: 'c1', stdout: '🙂', stderr: '', exit_code: 0 }),
+      native('response_item', { type: 'function_call_output', call_id: 'c1', output: '🙂' }),
+    ];
+    const results: any[] = [];
+    records.forEach((r, i) => {
+      for (const f of fragments(String(i), JSON.stringify(r), 11)) {
+        const v = assembler.push(f);
+        if ('record' in v) results.push(reader.describe(v.record));
+      }
+    });
+    const blocks = results.flatMap((r) => r.blocks);
+    expect(blocks.filter((b) => b.t === 'tool_call')).toHaveLength(1);
+    expect(blocks.filter((b) => b.t === 'tool_result')).toHaveLength(1);
+    expect(blocks.filter((b) => b.t === 'tool_call' || b.t === 'tool_result').every((b) => b.callId === 'c1')).toBe(
+      true,
+    );
+    expect(blocks.filter((b) => b.t === 'raw')).toHaveLength(4);
+  });
+});
+
+describe('Codex history edge cases', () => {
+  const native = (type: string, payload: unknown) => ({ type, payload });
+  it('keeps custom tools, MCP results, malformed arguments and future data inspectable', () => {
+    expect(
+      describeRecord(
+        native('response_item', {
+          type: 'custom_tool_call',
+          call_id: 'patch',
+          name: 'apply_patch',
+          input: '*** Begin Patch\n<x>',
+        }),
+      ).blocks[0],
+    ).toMatchObject({ t: 'tool_call', callId: 'patch', input: '*** Begin Patch\n<x>' });
+    expect(
+      describeRecord(
+        native('response_item', {
+          type: 'function_call',
+          call_id: 'malformed',
+          name: 'future-tool',
+          arguments: '{not-json',
+        }),
+      ).blocks[0],
+    ).toMatchObject({ t: 'tool_call', input: '{not-json' });
+    const result = describeRecord(
+      native('event_msg', {
+        type: 'mcp_tool_call_end',
+        call_id: 'mcp',
+        invocation: { server: 'local', tool: 'read' },
+        result: { Err: '<script>alert(1)</script>' },
+      }),
+    );
+    expect(result.blocks[0]).toMatchObject({
+      t: 'tool_result',
+      callId: 'mcp',
+      error: true,
+      text: '<script>alert(1)</script>',
+    });
+    const future = describeRecord(native('response_item', { type: 'future_tool', future: 'verbatim🙂' }));
+    expect(future.agent).toBe('codex');
+    expect(future.blocks).toHaveLength(1);
+    expect(future.blocks[0]).toMatchObject({ t: 'raw' });
+    expect((future.blocks[0] as any).json).toContain('verbatim🙂');
+  });
+  it('does not deduplicate commentary with a final answer having the same text', () => {
+    const reader = createRecordDescriber();
+    const one = reader.describe(native('event_msg', { type: 'agent_message', phase: 'commentary', message: 'same' }));
+    const two = reader.describe(
+      native('response_item', {
+        type: 'message',
+        role: 'assistant',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: 'same' }],
+      }),
+    );
+    expect([one, two].flatMap((x) => x.blocks).filter((b: any) => b.t === 'text')).toHaveLength(2);
+  });
+  it('starts a fresh pairing scope on repeated task markers and never links pi branches', () => {
+    const reader = createRecordDescriber();
+    const nodes = [];
+    for (let i = 0; i < 2; i++) {
+      reader.describe(native('event_msg', { type: 'task_started', turn_id: 'same-id' }));
+      nodes.push(reader.describe(native('event_msg', { type: 'user_message', message: 'same input' })));
+    }
+    expect(nodes.flatMap((n) => n.blocks).filter((b: any) => b.t === 'text')).toHaveLength(2);
+    expect(branchOf(nodes)).toMatchObject({ forked: false });
+  });
+  it('leaves pi and Claude inference unchanged after a full reader reset', () => {
+    const reader = createRecordDescriber();
+    reader.describe(native('session_meta', { id: 'native' }));
+    reader.reset();
+    expect(reader.describe({ type: 'message', id: 'pi-id', message: { role: 'user', content: 'pi' } }).agent).toBe(
+      'pi',
+    );
+    expect(reader.describe({ type: 'user', uuid: 'claude-id', message: { content: 'claude' } }).agent).toBe('claude');
+  });
+});
+it('pairs equivalent Codex reasoning records without hiding the alternate raw entry', () => {
+  const reader = createRecordDescriber();
+  const records = [
+    {
+      type: 'response_item',
+      payload: { type: 'reasoning', summary: [{ type: 'summary_text', text: 'reasoning once' }] },
+    },
+    { type: 'event_msg', payload: { type: 'agent_reasoning', text: 'reasoning once' } },
+  ];
+  const blocks = records.flatMap((r) => reader.describe(r).blocks);
+  expect(blocks.filter((b: any) => b.t === 'thinking')).toHaveLength(1);
+  expect(blocks.filter((b: any) => b.t === 'raw')).toHaveLength(2);
+});
+
+it.each(['shell', 'mcp'])(
+  'merges late authoritative %s failures into the single primary result across reads',
+  (kind) => {
+    const reader = createRecordDescriber();
+    const primary = reader.describe({
+      type: 'response_item',
+      payload: { type: 'function_call_output', call_id: 'same-call', output: 'initial output' },
+    });
+    const primaryResult = primary.blocks.find((b: any) => b.t === 'tool_result') as any;
+    expect(primaryResult.error).toBe(false);
+    const duplicate = reader.describe({
+      type: 'event_msg',
+      payload:
+        kind === 'shell'
+          ? { type: 'exec_command_end', call_id: 'same-call', stdout: 'failed output', exit_code: 1 }
+          : {
+              type: 'mcp_tool_call_end',
+              call_id: 'same-call',
+              invocation: { tool: 'read' },
+              result: { Err: 'denied' },
+            },
+    });
+    expect(primaryResult.error).toBe(true);
+    expect([primary, duplicate].flatMap((x) => x.blocks).filter((b: any) => b.t === 'tool_result')).toHaveLength(1);
+    expect((duplicate as any).resultUpdates).toEqual([primaryResult]);
+  },
+);
+it('does not downgrade an event failure when its response representation arrives later', () => {
+  const reader = createRecordDescriber();
+  const primary = reader.describe({
+    type: 'event_msg',
+    payload: { type: 'exec_command_end', call_id: 'c', stdout: 'failed', exit_code: 1 },
+  });
+  const duplicate = reader.describe({
+    type: 'response_item',
+    payload: { type: 'function_call_output', call_id: 'c', output: 'same operation' },
+  });
+  expect((primary.blocks.find((b: any) => b.t === 'tool_result') as any).error).toBe(true);
+  expect((duplicate as any).resultUpdates[0].error).toBe(true);
+});
+
+it('pairs a multi-paragraph native message with its event representation without trimming text', () => {
+  const reader = createRecordDescriber();
+  const response = reader.describe({
+    type: 'response_item',
+    payload: {
+      type: 'message',
+      role: 'user',
+      content: [
+        { type: 'input_text', text: 'one  ' },
+        { type: 'input_text', text: 'two' },
+      ],
+    },
+  });
+  const event = reader.describe({ type: 'event_msg', payload: { type: 'user_message', message: 'one  \ntwo' } });
+  const blocks = [response, event].flatMap((r) => r.blocks);
+  expect(blocks.filter((b: any) => b.t === 'text')).toEqual([{ t: 'text', role: 'user', text: 'one  \ntwo' }]);
+  expect(blocks.filter((b: any) => b.t === 'raw')).toHaveLength(2);
+});
+
+it('retains all assembled malformed JSON source text for raw inspection across fragments', () => {
+  const original = '{ "broken": ["你好🙂", }\n';
+  const assembler = createAssembler();
+  let result: any;
+  for (const fragment of fragments('broken-native', original, 5)) result = assembler.push(fragment);
+  expect(result).toEqual({ error: 'parse', json: original });
+  expect(assembler.partial).toBe(false);
 });

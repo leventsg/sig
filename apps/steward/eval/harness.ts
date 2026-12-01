@@ -44,6 +44,7 @@ export interface SeededLedger {
 export function seedWorld(seeded: SeededLedger, now: number): void {
   const { ledger, sql } = seeded;
   ledger.machines.setOnline("dev_eval", true, "MacBook Pro");
+  sql`UPDATE sh_machine SET agents = ${JSON.stringify(["pi", "codex"])} WHERE deviceId = 'dev_eval'`;
   // One repo the machine reported: the brief shows it, so the model has a repoRef for
   // dispatches without asking (the spike's world had none and its dispatch took no repo).
   sql`INSERT OR REPLACE INTO sh_repo (repoId, deviceId, name, path, defaultBranch, remote, updatedAt)

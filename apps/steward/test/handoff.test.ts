@@ -38,6 +38,12 @@ describe("decideContinuation (spec §5.3: resume vs new session)", () => {
     expect(decideContinuation({ previous: worker(), next, freshReview: false })).toEqual({ action: "resume", worker: worker() });
   });
 
+  it.each(["", undefined])("retains pi continuation for a legacy worker agent %s", (agent) => {
+    const previous = worker({ agent });
+    expect(decideContinuation({ previous, next, freshReview: false })).toMatchObject({ action: "resume" });
+    expect(decideContinuation({ previous, next: { ...next, agent: "codex" }, freshReview: false })).toMatchObject({ action: "new_session", reason: "agent_switch" });
+  });
+
   it("new session on an agent or machine switch", () => {
     expect(decideContinuation({ previous: worker(), next: { ...next, agent: "claude-code" }, freshReview: false })).toMatchObject({
       action: "new_session",

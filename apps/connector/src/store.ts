@@ -343,10 +343,10 @@ export class LocalStore {
   }
 
   /** §10: refresh the worker's session file and external-activity baseline. */
-  setSessionObservation(workerId: string, sessionFile: string, lastKnownEntryId: string | null): void {
+  setSessionObservation(workerId: string, sessionFile: string | null, lastKnownEntryId: string | null, sessionId?: string): void {
     this.db
-      .prepare("UPDATE worker SET sessionFile = ?, lastKnownEntryId = ?, updatedAt = ? WHERE workerId = ?")
-      .run(sessionFile, lastKnownEntryId, Date.now(), workerId);
+      .prepare("UPDATE worker SET sessionFile = ?, lastKnownEntryId = ?, sessionId = COALESCE(?, sessionId), updatedAt = ? WHERE workerId = ?")
+      .run(sessionFile, lastKnownEntryId, sessionId ?? null, Date.now(), workerId);
   }
 
   setWorkerState(workerId: string, state: string, lastOutcome?: string): void {

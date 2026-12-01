@@ -37,7 +37,16 @@ Two exact phrases stay deterministic and never reach the model — they mint cre
 
 ## Local coding agents
 
-**pi** is the default worker agent. When the `claude` CLI (Claude Code) is on the machine, the connector picks it up automatically and advertises it in `hello.agents` — ask the steward 「用 Claude Code 跑这个」 and it dispatches to a Claude Code worker: headless `claude -p` with stream-json output, a Sig `report` MCP tool, and the same outcome adjudication and branch relay as pi. The differences are declared honestly and degrade instead of pretending: Claude Code cannot be steered mid-run and cannot run read-only tasks, so those stay on pi.
+Codex is the default for a new Thread (or one with no previous worker). Install the official CLI separately with `npm install --global @openai/codex`, check `codex --version` (**stable 0.124.0 or newer**), and complete `codex login` or your local provider setup in a terminal. Never paste authentication files or keys into chat. The connector detects installed agents when it starts; after installation or repair, run `sig restart` and check the machine's advertised agents. A missing, broken, or too-old Codex installation is not advertised as available.
+
+Explicit agent selection wins; otherwise an existing Thread keeps its latest worker's agent. Missing agent values on old workers remain pi. Machines must support the selected agent: if Codex is unavailable, install/repair it or explicitly choose pi or Claude Code; Sig never silently falls back. Codex uses its local default model/provider and profile; an explicit task model overrides only the model. Sig's cloud model configuration is separate.
+
+Codex write tasks use `danger-full-access` with approval policy `never`; worktree isolation separates Git changes but is not a security sandbox. Read-only tasks enforce the `read-only` sandbox on both thread and turn, disable configured MCP servers, Apps, plugins, external execution features, web search and notify hooks (including selected-profile tool switches), and keep the local model/provider. `approveProject` is pi-specific and does not gate Codex write access. Codex supports steering, interruption, session continuation and structured final reports; image input and native queued follow-up are unavailable. Unsupported capabilities fail explicitly or use the connector's declared deferred delivery behavior.
+
+Codex's native session record stays on the machine. Summary/full history is streamed on demand through the authenticated relay, including after the agent process exits; the machine must remain online. Unknown entries retain raw content. There is no cloud archive or persistent browser cache. Missing records and invalid cursors return an error. Recovery uses the same official Codex thread and checks native delivery markers and record integrity; ambiguous delivery is never automatically replayed. This does not guarantee exactly-once shell/tool side effects or an OS-wide lock against other Codex apps. Recovery observation is limited to 64 MiB; full history rejects individual records above approximately 256 MiB rather than truncating them.
+
+Claude Code is discovered automatically when installed. It uses headless `claude -p`, stream-json and a Sig `report` MCP tool. Its adapter does not support read-only mode, images or mid-run steering; choose Codex or pi explicitly for read-only work.
+
 
 ## The web workspace
 

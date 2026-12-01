@@ -15,7 +15,7 @@ Its name comes from **Sigma (Σ)**, the summation symbol: bringing the agents ac
 Talk to Sig in its web workspace. Ask it to work on a repository, follow up on a task, or pick up where you left off. Sig coordinates the work; a lightweight **connector** on each machine runs the local agents and brings back their progress and results.
 
 - **One conversation across machines.** Keep track of tasks, follow-ups, and decisions in one place.
-- **Your agents, on your computers.** Use pi, or Claude Code when installed, in repositories you choose to connect.
+- **Your agents, on your computers.** Use Codex by default, or explicitly choose pi or Claude Code, in repositories you choose to connect.
 - **Context that lasts.** Conversation and task state persist in the Durable Object. Full coding-agent session records stay on the machine and can be viewed while it is online.
 
 ## Get started
@@ -78,6 +78,14 @@ The connector makes an outbound connection to Sig; you do not need to open an in
 
 > If your agent cannot read the repository, give it GitHub access or a local checkout. The connector runbook includes a source-install path when the npm package is unavailable. If `workers.dev` is unreachable from your network, the deployment runbook covers using a custom domain.
 
+## Local agent setup
+
+Codex is the default for a new Thread (or one with no previous worker). Install the official CLI separately with `npm install --global @openai/codex`, check `codex --version` (**stable 0.124.0 or newer**), and complete `codex login` or your local provider setup in a terminal. Never paste authentication files or keys into chat. The connector detects installed agents when it starts; after installation or repair, run `sig restart` and check the machine's advertised agents. A missing, broken, or too-old Codex installation is not advertised as available.
+
+Explicit agent selection wins; otherwise an existing Thread keeps its latest worker's agent. Missing agent values on old workers remain pi. Machines must support the selected agent: if Codex is unavailable, install/repair it or explicitly choose pi or Claude Code; Sig never silently falls back. Codex uses its local default model/provider and profile; an explicit task model overrides only the model. Sig's cloud model configuration is separate.
+
+See [agent behavior and permissions](docs/usage.md#local-coding-agents) before starting write tasks.
+
 ## Start a conversation
 
 Once a machine is connected, try:
@@ -92,7 +100,7 @@ The workspace brings together messages, task threads, decisions that need you, c
 
 ## How it fits together
 
-**You → Sig on Cloudflare → connector on your machine → pi / Claude Code**
+**You → Sig on Cloudflare → connector on your machine → Codex / pi / Claude Code**
 
 The cloud agent uses **`@earendil-works/pi-durable`** for its agent runtime and a **Cloudflare Durable Object** for persistent state and coordination. Each connector maintains a WebSocket connection, starts local coding-agent sessions, and reports progress back to Sig. Your code and full session files stay on the machine; local coding agents use their configured model providers as usual.
 

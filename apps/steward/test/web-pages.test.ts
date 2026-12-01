@@ -185,7 +185,7 @@ describe("the machines dialog: online state and revocation (protocol §5.1)", ()
       machines: Array<{ id: string; name: string; online: boolean; revoked?: boolean; agents: string[] }>;
     };
     const machine = snap.machines.find((m) => m.id === fake.deviceId);
-    expect(machine).toMatchObject({ name: "mac-studio", online: true, agents: ["pi"] }); // hello's kinds, not [object Object]
+    expect(machine).toMatchObject({ name: "mac-studio", online: true, agents: ["pi", "codex"] }); // hello's kinds, not [object Object]
 
     // The mutation needs the session's csrf token in the header (workspace-api.ts).
     const csrf = snap.csrf as string;

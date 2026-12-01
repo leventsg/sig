@@ -15,7 +15,7 @@ Sig 是一个可自行部署的 **Personal Agent（个人智能体）**，基于
 打开网页工作台，就能和 Sig 对话：让它处理某个仓库的任务、追问进度，或者接着上次的工作继续做。Sig 负责协调，每台电脑上的轻量 **connector（连接器）** 负责运行本地 agent，再把进展和结果带回来。
 
 - **多台机器，一处对话。** 在同一个地方跟进任务、继续讨论、处理需要你决定的事情。
-- **用你自己的电脑和 agent。** 支持 pi，以及已安装的 Claude Code；由你选择开放哪些仓库。
+- **用你自己的电脑和 agent。** 默认使用 Codex，也可显式选择 pi 或 Claude Code；由你选择开放哪些仓库。
 - **上下文持续保留。** 对话和任务状态保存在 Durable Object 中；coding agent 的完整会话记录留在本机，机器在线时可以查看。
 
 ## 开始使用
@@ -75,6 +75,14 @@ Connector 会主动连接 Sig，你无需给电脑开放入站端口。本地 ag
 
 > 如果你的 agent 无法读取仓库，需要先授予 GitHub 访问权限，或提供本地 checkout。npm 包暂不可用时，connector 指南提供从源码安装的路径。如果所在网络无法访问 `workers.dev`，部署指南也包含自定义域名的配置方法。
 
+## 本地 agent 配置
+
+新事项（或没有历史 worker 的事项）默认使用 Codex。另行安装官方 CLI：`npm install --global @openai/codex`，检查 `codex --version`（**稳定版 0.124.0 或更新版本**），并在终端完成 `codex login` 或本机服务商配置。不要把认证文件或 key 粘贴到聊天中。connector 在启动时检测已安装的 agent；安装或修复后运行 `sig restart`，检查机器上报的 agent。缺失、损坏或版本过旧的 Codex 不会被上报为可用。
+
+显式选择 agent 优先；否则已有事项沿用最新 worker 的 agent。旧 worker 缺失 agent 值时仍按 pi 处理。机器必须支持所选 agent：Codex 不可用时，安装/修复它，或显式选择 pi、Claude Code；Sig 不会静默回退。Codex 使用本机默认模型、服务商和 profile；显式任务模型只覆盖模型。Sig 的云端模型配置独立。
+
+写任务前请阅读[agent 行为与权限](docs/usage.zh-CN.md#本地-coding-agent)。
+
 ## 开始对话
 
 连接电脑后，可以试试：
@@ -89,7 +97,7 @@ Connector 会主动连接 Sig，你无需给电脑开放入站端口。本地 ag
 
 ## 它如何工作
 
-**你 → Cloudflare 上的 Sig → 电脑上的 connector → pi / Claude Code**
+**你 → Cloudflare 上的 Sig → 电脑上的 connector → Codex / pi / Claude Code**
 
 云端 agent 使用 **`@earendil-works/pi-durable`** 运行，借助 **Cloudflare Durable Object** 持久化状态并协调任务。Connector 通过 WebSocket 保持连接，在本地启动 coding agent 会话，再把进度回传给 Sig。代码和完整会话文件留在本机；本地 coding agent 仍会照常使用它配置的模型服务。
 

@@ -1,7 +1,7 @@
 // The session viewer's pure half (no DOM; session.js draws what this describes).
 //
 // A machine records each worker's session as JSON lines — pi's session file or Claude Code's
-// transcript. The viewer receives those lines whole (reassembled from fragments) and shows them
+// transcript, or Codex's native rollout. The viewer receives those lines whole (reassembled from fragments) and shows them
 // as written. Nothing is dropped here: a record or block this module does not recognise becomes
 // a `raw` block — collapsed in the page, but present.
 //
@@ -61,7 +61,7 @@ export function createAssembler() {
       try {
         return { record: JSON.parse(json) };
       } catch {
-        return { error: 'parse' };
+        return { error: 'parse', json };
       }
     },
     /** True while an entry is half-received. */
@@ -211,26 +211,280 @@ function claudeEntry(record) {
   }
 }
 
+// ---- Codex native rollout records (rust-v0.124.0 protocol.rs/models.rs) -------------------------
+
+const CODEX_TYPES = new Set(['session_meta', 'response_item', 'event_msg', 'turn_context', 'compacted', 'world_state']);
+const parsedArguments = (value) => {
+  if (typeof value !== 'string') return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+};
+const codexCallId = (p) => asText(p.call_id) || asText(p.id);
+const codexCommand = (p) => (Array.isArray(p.command) ? p.command.join(' ') : asText(p.command));
+function codexResult(p, name = '') {
+  const output = Array.isArray(p.output)
+    ? p.output.map((part) =>
+        isObject(part) && ['input_text', 'output_text'].includes(part.type) ? { type: 'text', text: part.text } : part,
+      )
+    : p.output;
+  return toolResult(codexCallId(p), name || asText(p.name), output, p.is_error === true);
+}
+function codexResponse(p) {
+  switch (p.type) {
+    case 'message': {
+      if (!Array.isArray(p.content)) return [raw('message', p)];
+      const blocks = [],
+        texts = [];
+      for (const part of p.content) {
+        if (isObject(part) && ['input_text', 'output_text'].includes(part.type) && typeof part.text === 'string')
+          texts.push(part.text);
+        else if (isObject(part) && part.type === 'input_image') {
+          const match = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/.exec(
+            asText(part.image_url),
+          );
+          blocks.push(match ? { t: 'image', image: { mime: match[1], data: match[2] } } : raw('image', part));
+        } else blocks.push(raw(asText(part?.type) || 'content', part));
+      }
+      if (texts.length)
+        blocks.unshift({ t: 'text', role: p.role === 'user' ? 'user' : 'assistant', text: texts.join('\n') });
+      if (!['user', 'assistant'].includes(p.role))
+        return [meta('system', asText(p.role), texts.join('\n')), ...blocks.filter((b) => b.t !== 'text')];
+      return blocks;
+    }
+    case 'reasoning': {
+      const sections = [...(Array.isArray(p.summary) ? p.summary : []), ...(Array.isArray(p.content) ? p.content : [])];
+      const text = sections
+        .map((part) => (isObject(part) ? asText(part.text) : asText(part)))
+        .filter(Boolean)
+        .join('\n');
+      return [{ t: 'thinking', text, redacted: !text && !!p.encrypted_content }];
+    }
+    case 'function_call':
+      return [
+        {
+          t: 'tool_call',
+          callId: codexCallId(p),
+          name: [asText(p.namespace), asText(p.name)].filter(Boolean).join('.'),
+          input: parsedArguments(p.arguments),
+        },
+      ];
+    case 'custom_tool_call':
+      return [{ t: 'tool_call', callId: codexCallId(p), name: asText(p.name), input: p.input }];
+    case 'local_shell_call':
+      return [{ t: 'tool_call', callId: codexCallId(p), name: 'shell', input: p.action }];
+    case 'function_call_output':
+    case 'custom_tool_call_output':
+      return [codexResult(p)];
+    case 'tool_search_call':
+      return [{ t: 'tool_call', callId: codexCallId(p), name: 'tool_search', input: parsedArguments(p.arguments) }];
+    case 'tool_search_output':
+      return [toolResult(codexCallId(p), 'tool_search', p.tools, p.status === 'failed')];
+    case 'web_search_call':
+      return [{ t: 'tool_call', callId: codexCallId(p), name: 'web_search', input: p.action }];
+    case 'compaction':
+    case 'compaction_summary':
+      return [meta('compaction', '', asText(p.message) || asText(p.summary))];
+    default:
+      return [raw(asText(p.type) || 'response_item', p)];
+  }
+}
+function codexEvent(p) {
+  switch (p.type) {
+    case 'user_message':
+      return [{ t: 'text', role: 'user', text: asText(p.message) }];
+    case 'agent_message':
+      return [{ t: 'text', role: 'assistant', text: asText(p.message) }];
+    case 'agent_reasoning':
+    case 'agent_reasoning_raw_content':
+      return [{ t: 'thinking', text: asText(p.text), redacted: false }];
+    case 'exec_command_begin':
+      return [
+        { t: 'tool_call', callId: codexCallId(p), name: 'shell', input: { command: codexCommand(p), cwd: p.cwd } },
+      ];
+    case 'exec_command_end':
+      return [
+        toolResult(
+          codexCallId(p),
+          'shell',
+          asText(p.aggregated_output) || [asText(p.stdout), asText(p.stderr)].filter(Boolean).join('\n'),
+          p.exit_code !== undefined && p.exit_code !== 0,
+        ),
+      ];
+    case 'mcp_tool_call_begin':
+      return [
+        {
+          t: 'tool_call',
+          callId: codexCallId(p),
+          name: [asText(p.invocation?.server), asText(p.invocation?.tool)].filter(Boolean).join('.'),
+          input: p.invocation?.arguments,
+        },
+      ];
+    case 'mcp_tool_call_end': {
+      const result = isObject(p.result) ? p.result : {};
+      return [
+        toolResult(
+          codexCallId(p),
+          asText(p.invocation?.tool),
+          result.Ok?.content ?? result.Err ?? p.result,
+          result.Err !== undefined || result.Ok?.isError === true,
+        ),
+      ];
+    }
+    case 'patch_apply_begin':
+      return [{ t: 'tool_call', callId: codexCallId(p), name: 'apply_patch', input: p.changes }];
+    case 'patch_apply_end':
+      return [
+        toolResult(
+          codexCallId(p),
+          'apply_patch',
+          [asText(p.stdout), asText(p.stderr)].filter(Boolean).join('\n'),
+          p.success === false,
+        ),
+      ];
+    case 'token_count':
+      return [
+        meta(
+          'usage',
+          Number.isFinite(p.info?.total_token_usage?.total_tokens)
+            ? `${p.info.total_token_usage.total_tokens} tokens`
+            : '',
+          pretty(p),
+        ),
+      ];
+    case 'error':
+    case 'warning':
+      return [meta(p.type, '', asText(p.message) || pretty(p))];
+    case 'context_compacted':
+      return [meta('compaction')];
+    case 'task_started':
+    case 'turn_started':
+      return [meta('turn', asText(p.turn_id), 'started')];
+    case 'task_complete':
+    case 'turn_complete':
+      return [meta('turn', asText(p.turn_id), 'completed')];
+    case 'turn_aborted':
+      return [meta('turn', asText(p.turn_id), asText(p.reason) || 'interrupted')];
+    default:
+      return [raw(asText(p.type) || 'event_msg', p)];
+  }
+}
+function codexEntry(record) {
+  const p = isObject(record.payload) ? record.payload : {};
+  let blocks;
+  switch (record.type) {
+    case 'session_meta':
+      blocks = [meta('session', asText(p.cwd), [asText(p.id), asText(p.cli_version)].filter(Boolean).join(' · '))];
+      break;
+    case 'turn_context':
+      blocks = [meta('model', asText(p.model), pretty(p))];
+      break;
+    case 'response_item':
+      blocks = codexResponse(p);
+      break;
+    case 'event_msg':
+      blocks = codexEvent(p);
+      break;
+    case 'compacted':
+      blocks = [meta('compaction', '', asText(p.message))];
+      break;
+    default:
+      blocks = [];
+  }
+  // The original remains inspectable even for understood entries and future fields.
+  return [...blocks.filter((b) => b.t !== 'raw'), raw(asText(record.type) || 'entry', record)];
+}
+
+/** Stateful only within one open view: pair alternate native representations in file order. */
+export function createRecordDescriber(agentHint = '') {
+  let hint = agentHint,
+    turn = null,
+    unmatched = new Map();
+  return {
+    describe(record) {
+      const described = describeRecord(record, hint);
+      if (described.agent !== 'codex') return described;
+      hint = 'codex';
+      const p = isObject(record?.payload) ? record.payload : {};
+      const nextTurn =
+        record?.type === 'turn_context'
+          ? p.turn_id
+          : record?.type === 'event_msg' && ['task_started', 'turn_started'].includes(p.type)
+            ? p.turn_id
+            : undefined;
+      if (
+        record?.type === 'session_meta' ||
+        (record?.type === 'event_msg' && ['task_started', 'turn_started'].includes(p.type)) ||
+        (typeof nextTurn === 'string' && nextTurn !== turn)
+      ) {
+        turn = nextTurn ?? null;
+        unmatched = new Map();
+      }
+      const source = ['response_item', 'event_msg'].includes(record?.type) ? record.type : '';
+      if (!source) return described;
+      described.blocks = described.blocks.filter((block) => {
+        const semantic =
+          block.t === 'text'
+            ? ['text', block.role, p.phase === 'commentary' ? 'commentary' : 'final', block.text]
+            : block.t === 'thinking' && block.text
+              ? ['thinking', block.text, block.redacted]
+              : ['tool_call', 'tool_result'].includes(block.t) && block.callId
+                ? [block.t, block.callId]
+                : null;
+        if (!semantic) return true;
+        const key = JSON.stringify(semantic),
+          other = source === 'response_item' ? 'event_msg' : 'response_item';
+        const counts = unmatched.get(key) ?? { response_item: [], event_msg: [] };
+        if (counts[other].length > 0) {
+          const primary = counts[other].shift();
+          if (block.t === 'tool_result') {
+            // Native response outputs lack execution status. Preserve authoritative
+            // event failures and notify existing cards when a later page supplies it.
+            primary.error = primary.error || block.error;
+            if (!primary.name) primary.name = block.name;
+            if (!primary.text) primary.text = block.text;
+            if (!primary.images.length) primary.images = block.images;
+            (described.resultUpdates ??= []).push(primary);
+          }
+          unmatched.set(key, counts);
+          return false;
+        }
+        counts[source].push(block);
+        unmatched.set(key, counts);
+        return true;
+      });
+      return described;
+    },
+    reset() {
+      hint = agentHint;
+      turn = null;
+      unmatched = new Map();
+    },
+  };
+}
+
 /**
  * One recorded entry, ready to draw. `id`/`parentId` place it in the agent's conversation tree
  * (null for entries outside it, like pi's file header); `agent` says which format it was.
  */
-export function describeRecord(record) {
+export function describeRecord(record, agentHint = '') {
   if (!isObject(record)) return { id: null, parentId: null, at: null, agent: 'unknown', sidechain: false, model: '', blocks: [raw('entry', record)] };
   const type = asText(record.type);
-  const agent = PI_TYPES.has(type) ? 'pi' : typeof record.uuid === 'string' || ['user', 'assistant', 'system', 'summary'].includes(type) ? 'claude' : 'unknown';
-  const id = type === 'session' ? null : asText(record.id) || asText(record.uuid) || null;
+  const agent = agentHint === 'codex' || CODEX_TYPES.has(type) ? 'codex' : PI_TYPES.has(type) ? 'pi' : typeof record.uuid === 'string' || ['user', 'assistant', 'system', 'summary'].includes(type) ? 'claude' : 'unknown';
+  const id = agent === 'codex' || type === 'session' ? null : asText(record.id) || asText(record.uuid) || null;
   const parent = record.parentId ?? record.parentUuid;
   const at = Date.parse(asText(record.timestamp));
   const message = isObject(record.message) ? record.message : {};
   return {
     id,
-    parentId: typeof parent === 'string' ? parent : null,
+    parentId: agent !== 'codex' && typeof parent === 'string' ? parent : null,
     at: Number.isFinite(at) ? at : null,
     agent,
-    sidechain: record.isSidechain === true,
-    model: asText(message.model),
-    blocks: agent === 'pi' ? piEntry(record) : agent === 'claude' ? claudeEntry(record) : [raw(type || 'entry', record)],
+    sidechain: agent !== 'codex' && record.isSidechain === true,
+    model: agent === 'codex' ? asText(record.payload?.model) : asText(message.model),
+    blocks: agent === 'codex' ? codexEntry(record) : agent === 'pi' ? piEntry(record) : agent === 'claude' ? claudeEntry(record) : [raw(type || 'entry', record)],
   };
 }
 

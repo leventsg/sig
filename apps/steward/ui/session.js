@@ -14,7 +14,7 @@ import { h, icon } from './dom.js';
 import { formatClock } from './format.js';
 import { localeTag, t, tOr } from './i18n.js';
 import { markup } from './markup.js';
-import { branchOf, callSummary, clip, createAssembler, describeRecord, imageSrc, inputRows, placeOf } from './session-model.js';
+import { branchOf, callSummary, clip, createAssembler, createRecordDescriber, imageSrc, inputRows, placeOf } from './session-model.js';
 
 const PAGE_BYTES = 1024 * 1024; // per read; the page appears as the file loads
 const AUTO_LOAD_CHARS = 64 * 1024 * 1024; // past this the reader decides whether to keep loading
@@ -50,9 +50,11 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
     streaming: false,
     cursor: null,
     assembler: createAssembler(),
+    describer: createRecordDescriber(),
     items: [],
     callIds: new Set(), // every tool call seen, drawn or not
     results: new Map(), // callId → result block
+    resultViews: new Map(), // standalone result cards awaiting a recorded call
     callViews: new Map(), // callId → the drawn call, so a late result can join it
     unreadable: new Set(), // entries already reported unreadable (one notice per entry, not per fragment)
     loadedChars: 0,
@@ -176,7 +178,15 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
     return control.details;
   }
 
-  const standaloneResult = (block) => fold([h('span', { class: 'sv-tool-name' }, block.name || t('svTool')), h('span', { class: 'sv-tool-summary' }, t('svResult')), toolStatus(block)], () => h('div', { class: 'sv-fold-body' }, resultBody(block)), 'sv-tool').details;
+  function standaloneResult(block) {
+    const head = result => [h('span', { class: 'sv-tool-name' }, result.name || t('svTool')), h('span', { class: 'sv-tool-summary' }, t('svResult')), toolStatus(result)];
+    const control = fold(head(block), () => h('div', { class: 'sv-fold-body' }, resultBody(view.results.get(block.callId) ?? block)), 'sv-tool');
+    if (block.callId) view.resultViews.set(block.callId, {
+      details: control.details,
+      setResult(result) { control.details.querySelector('summary').replaceChildren(...head(result)); control.rebuild(); },
+    });
+    return control.details;
+  }
 
   function bashNode(block) {
     const status = block.cancelled ? t('svCancelled') : block.exitCode === null ? '' : `exit ${block.exitCode}`;
@@ -279,6 +289,7 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
   function redrawAll() {
     list.replaceChildren();
     view.callViews.clear();
+    view.resultViews.clear();
     view.drawnEnd = 0;
     if (!view.initial) {
       view.branch = branchOf(view.items);
@@ -400,11 +411,21 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
 
   function addItem(described) {
     for (const block of described.blocks) {
-      if (block.t === 'tool_call' && block.callId) view.callIds.add(block.callId);
+      if (block.t === 'tool_call' && block.callId) {
+        view.callIds.add(block.callId);
+        view.resultViews.get(block.callId)?.details.remove();
+        view.resultViews.delete(block.callId);
+      }
       if (block.t === 'tool_result' && block.callId) {
         view.results.set(block.callId, block);
         view.callViews.get(block.callId)?.setResult(block);
+        view.resultViews.get(block.callId)?.setResult(block);
       }
+    }
+    for (const result of described.resultUpdates ?? []) {
+      view.results.set(result.callId, result);
+      view.callViews.get(result.callId)?.setResult(result);
+      view.resultViews.get(result.callId)?.setResult(result);
     }
     view.items.push(described);
   }
@@ -416,10 +437,10 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
     if (result.error) {
       if (view.unreadable.has(entry?.id)) return false;
       view.unreadable.add(entry?.id);
-      addItem({ id: null, parentId: null, at: null, agent: 'unknown', sidechain: false, model: '', blocks: [{ t: 'raw', title: t('svUnreadable'), json: result.error }] });
+      addItem({ id: null, parentId: null, at: null, agent: 'unknown', sidechain: false, model: '', blocks: [{ t: 'raw', title: t('svUnreadable'), json: typeof result.json === 'string' ? result.json : result.error }] });
       return true;
     }
-    addItem(describeRecord(result.record));
+    addItem(view.describer.describe(result.record));
     return true;
   }
 
@@ -507,10 +528,12 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
     view.resets += 1;
     view.cursor = null;
     view.assembler.reset();
+    view.describer.reset();
     view.items = [];
     view.callIds.clear();
     view.results.clear();
     view.callViews.clear();
+    view.resultViews.clear();
     view.unreadable.clear();
     view.loadedChars = 0;
     view.initial = true;

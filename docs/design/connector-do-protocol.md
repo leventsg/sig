@@ -4,6 +4,12 @@ Status: draft v0.1. Based on: [product spec](../spec.md), [connector–pi integr
 
 This document defines the **transport, authentication, pairing, reliable delivery, and message formats** between the connector (a daemon on the user's machine) and the steward (a Cloudflare Durable Object). The semantics of commands and events come from [connector-pi.md](connector-pi.md); this document specifies only how they travel over the wire. How the steward side processes events, updates memory, and notifies the user is designed in a separate document.
 
+## Codex and agent compatibility addendum
+
+[ADR-0013](../adr/0013-codex-app-server-workers.md) adds Codex App Server using existing agent, sessionId, sessionFile and opaque-cursor fields; no database schema or cloud message is added. The connector advertises Codex capabilities in `hello.agents` only after detecting stable Codex ≥0.124.0. New Threads default to Codex; existing Threads inherit the latest worker's agent, with explicit selection taking priority. Missing legacy worker.agent, empty legacy machine agents and old `start_worker` messages without agent remain pi-compatible: the compatibility value is separate from the new default. Codex and other non-pi dispatches carry the selected agent explicitly; pi may omit it for legacy compatibility; machine capabilities must match, including on offline queue/switch/retry paths.
+
+Codex sessionId is the official thread ID; sessionFile is the local path returned by thread/start/resume and persisted locally, never an arbitrary cloud-supplied path. History reuses authenticated in-memory relay, fragmentation and backpressure; raw content is not stored in cloud tables, ordinary logs or a persistent browser cache. Native markers provide delivery evidence; uncertainty stays ambiguous and is never automatically resent, without guaranteeing exactly-once arbitrary tool side effects. Permissions and capability limits are documented in [usage](../usage.md#local-coding-agents).
+
 ## 1. Goals and non-goals
 
 Goals:
@@ -131,7 +137,7 @@ outbox(cmdId PK, deviceId, workerId?, cseq, kind, payload, notAfter?,
 
 ### 4.4 Why not exactly-once
 
-Both ends can crash at any moment; exactly-once is unattainable. The trade-off: **commands are delivered at least once, deduplicated by the connector on `cmdId`, and in undecidable cases the connector reports `ambiguous` rather than re-sending**; events are at-least-once, deduplicated on `(workerId, seq)`. The result is semantically equal to exactly-once, and every crash scenario has a well-defined outcome.
+Both ends can crash at any moment; exactly-once is unattainable. The trade-off: **commands are delivered at least once, deduplicated by the connector on `cmdId`, and in undecidable cases the connector reports `ambiguous` rather than re-sending**; events are at-least-once, deduplicated on `(workerId, seq)`. This prevents automatic command replay when delivery is uncertain; it does not guarantee exactly-once shell/tool side effects.
 
 ## 5. Authentication and pairing
 
@@ -255,7 +261,7 @@ Common envelope:
 | `kind` | `args` | Notes |
 |---|---|---|
 | `register_repo` | `path` | Authenticated owner web action. Registers any existing directory and returns its canonical identity plus detected Git capability. No project approval or write-policy changes. |
-| `start_worker` | `threadId, repoId, mode, base?, prompt, images?, model?` | Maps to connector-pi.md §6.1; `repoId` must be in the connector's whitelist |
+| `start_worker` | `threadId, repoId, mode, agent?, base?, prompt, images?, model?` | Maps to connector-pi.md §6.1; `repoId` must be in the connector's whitelist |
 | `send` | `text, images?, intent` | `intent: now \| after \| auto` |
 | `interrupt` | `then?: { text }` | Abort, optionally followed by one new instruction |
 | `resume` | `reason` | |

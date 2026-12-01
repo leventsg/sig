@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   configureAndBind,
   connectAndHello,
+  CODEX_TEST_AGENT,
   ownerStub,
   pairDevice,
   resetLedgerState,
@@ -24,7 +25,7 @@ async function connectedMachine(machine: string) {
   const { deviceId, token } = await pairDevice(machine);
   const { ws, reader } = await connectAndHello(deviceId, token, 1, {
     machine: { name: machine, memTotalMB: 65536, memFreeMB: 31000 },
-    agents: [{ kind: "pi", version: "1.2.0", capabilities: { steer: true } }],
+    agents: [{ kind: "pi", version: "1.2.0", capabilities: { steer: true } }, CODEX_TEST_AGENT],
     repos: [{ repoId: "/srv/repo-a", name: "repo-a", path: "/srv/repo-a", defaultBranch: "main", remote: "git@example:repo-a.git" }],
     limits: { maxWorkers: 4, running: 0 },
   });

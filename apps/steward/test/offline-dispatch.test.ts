@@ -149,11 +149,38 @@ describe("dispatch at an offline machine: hold + ask (protocol §7.3)", () => {
     expect(after.threads[0]!.workers[0]!.lastOutcome).toBe("cancelled");
     const [cmd] = await online.waitForCmds(1);
     expect(cmd!.kind).toBe("start_worker");
+    expect(cmd!.args).toMatchObject({ agent: "codex" });
     expect((cmd!.args as Record<string, unknown>).threadId).toBe(threadId);
     expect(offline.cmds).toHaveLength(0); // nothing ever went to the offline machine
     expect((await sentTexts()).some((t) => t.includes("mac-mini"))).toBe(true); // "put it on X"
     await online.close();
     await offline.close();
+  });
+
+  it("keeps a Codex command held when alternative machines only support pi", async () => {
+    const offline = await pairFakeConnector("codex-only", { run: null, agents: ["codex"] });
+    const online = await pairFakeConnector("pi-only", { run: null, agents: ["pi"] });
+    await offline.connect();
+    await online.connect();
+    offline.close();
+    await snapshotWhere((s) => !s.machines.find((m) => m.name === "codex-only")?.online, "Codex machine offline");
+    await ownerStub().dispatchForTest({ prompt: "任务", repoRef: "repo-a", newTitle: "Codex offline", machineHint: "codex-only" });
+    const snap = await snapshotWhere((s) => s.threads[0]?.workers[0]?.state === "starting", "held worker");
+    const cmdId = snap.threads[0]!.workers[0]!.cmdId!;
+    await waitWhileOutboundPending();
+    const card = (await askCardOf(cmdId))!;
+    await click(card, "switch_machine");
+    await waitWhileOutboundPending();
+    expect((await ownerStub().outboxRow(cmdId))?.state).toBe("queued");
+    expect((await ownerStub().debugSnapshot()).threads[0]!.workers).toHaveLength(1);
+    expect(online.cmds).toHaveLength(0);
+    expect((await sentTexts()).some((t) => t.includes("原任务仍扣着"))).toBe(true);
+    await click(card, "wait_online");
+    await offline.connect();
+    const [cmd] = await offline.waitForCmds(1);
+    expect(cmd!.args).toMatchObject({ agent: "codex" });
+    online.close();
+    offline.close();
   });
 
   it("switch with no alternative tells the owner the original stays held", async () => {
